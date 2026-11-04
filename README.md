@@ -2,7 +2,7 @@
 
 Optimized primitives for inter-GPU communication.
 
-This repository is NVIDIA NCCL 2.32.3 with two small patches for Windows. It builds with CUDA 12.x, which Volta (V100) and older GPUs need because CUDA 13 dropped them, and it no longer sleeps for milliseconds in its Windows wait loops. See [Build on Windows](#build-on-windows).
+This repository is NVIDIA NCCL 2.32.3 with a few small patches for Windows. It builds with CUDA 12.x, which Volta (V100) and older GPUs need because CUDA 13 dropped them, and it no longer sleeps for milliseconds in its Windows wait loops. It also includes two Windows fixes from NVIDIA's unreleased `staging` branch: destroying a communicator no longer hangs when another one shares its GPUs, and `NCCL_DEBUG_FILE` no longer crashes. See [Build on Windows](#build-on-windows).
 
 ## Introduction
 
@@ -42,12 +42,15 @@ To use it, put `install\bin` on `PATH` or copy `nccl.dll` next to your executabl
 
 - Windows Server 2022, Visual Studio 2022 Build Tools (MSVC 14.44), CUDA 12.9, CMake 4.3, Ninja 1.13
 - 4x Tesla V100-SXM2 connected by NVLink, in TCC mode. WDDM mode is untested.
-- Single-process AllReduce, AllGather and Broadcast, with every result checked. AllReduce reaches about 118 GB/s bus bandwidth at 256 MB.
+- Single-process AllReduce, AllGather and Broadcast, with every result checked, using the LL, LL128 and Simple protocols. AllReduce reaches about 118 GB/s bus bandwidth at 256 MB.
+- Two communicators over the same 4 GPUs in one process, each destroyed in turn.
 
 ### Changes from NVIDIA NCCL 2.32.3
 
 - **Builds with CUDA 12.x.** The build uses C++14 when CUDA is older than 13, but two `static_assert`s used a form that needs C++17.
 - **No oversleeping on Windows.** NCCL's async job waits asked for a 1 µs sleep, which Windows rounds up to 1-16 ms. They now yield for the first 50 ms of a wait before falling back to sleeping.
+- **No hang when destroying one of several communicators** (NVIDIA commit acc8d06c, from `staging`). Windows named each proxy pool's shared memory after the process ID and GPU only. A second communicator on the same GPU therefore reopened and cleared the first one's pool, and `ncclCommDestroy` on the first then waited forever. Each mapping now gets a random name.
+- **`NCCL_DEBUG_FILE` works** (NVIDIA commit 9d70ea67, from `staging`). The Windows C runtime rejects line buffering with a zero-size buffer and ended the process before the first log line. The log file is now unbuffered.
 
 ### Windows notes
 
