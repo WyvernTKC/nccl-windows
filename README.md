@@ -51,6 +51,7 @@ To use it, put `install\bin` on `PATH` or copy `nccl.dll` next to your executabl
 - **No oversleeping on Windows.** NCCL's async job waits asked for a 1 µs sleep, which Windows rounds up to 1-16 ms. They now yield for the first 50 ms of a wait before falling back to sleeping.
 - **No hang when destroying one of several communicators** (NVIDIA commit acc8d06c, from `staging`). Windows named each proxy pool's shared memory after the process ID and GPU only. A second communicator on the same GPU therefore reopened and cleared the first one's pool, and `ncclCommDestroy` on the first then waited forever. Each mapping now gets a random name.
 - **`NCCL_DEBUG_FILE` works** (NVIDIA commit 9d70ea67, from `staging`). The Windows C runtime rejects line buffering with a zero-size buffer and ended the process before the first log line. The log file is now unbuffered.
+- **Broadcast stays on LL128 for mid-size messages on Volta NVLink.** The tuning model switched a ring Broadcast to the Simple protocol at 4 MB. Simple forwards a chunk only after receiving all of it, which the model did not count, so LL128 stays faster up to about 128 MB (35% at 4-8 MB, 10% at 64 MB on 4x V100). The model now adds that delay for single-node pre-Ampere NVLink systems; other systems are unchanged.
 
 ### Windows notes
 

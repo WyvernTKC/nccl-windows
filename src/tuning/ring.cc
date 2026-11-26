@@ -135,6 +135,20 @@ ncclResult_t ncclTuningRingModelSim(struct ncclTuningInput_t* const inputs, stru
     }
     lat *= plateauFactor; // Plateau effect of ring
   }
+  // Ring/Simple Broadcast is store-and-forward: a rank forwards a chunk only once it has received
+  // all of it, so each hop after the first adds one chunk transfer time. LL and LL128 forward data
+  // as it arrives and do not pay this. Without this term the model moves Broadcast to Simple at
+  // 4 MB on a 4x V100 NVLink mesh, where LL128 stays faster up to about 128 MB.
+  // Measured on single-node Volta NVLink only, so limited to that case.
+  if (inputs->func == ncclFuncBroadcast && tuning->algo == NCCL_ALGO_RING && tuning->proto == NCCL_PROTO_SIMPLE &&
+      inputs->comm->nNodes == 1 && inputs->comm->nRanks > 2 && inputs->comm->minCompCap < 80 &&
+      inputs->comm->graphs[NCCL_ALGO_RING].typeIntra == PATH_NVL && inputs->comm->nChannels > 0) {
+    float chunkBytes = (float)(inputs->comm->buffSizes[NCCL_PROTO_SIMPLE] / NCCL_STEPS * BROADCAST_CHUNKSTEPS);
+    float opBytesPerChannel =
+      (float)inputs->nBytes / ((float)inputs->comm->nChannels * (float)std::max(1, inputs->numPipeOps));
+    float bwPerChannel = bw / inputs->comm->nChannels; // GB/s, i.e. 1000 bytes per us
+    lat += (inputs->comm->nRanks - 2) * std::min(opBytesPerChannel, chunkBytes) / (1000 * bwPerChannel);
+  }
   tuning->timeUs = ncclTuningGetTime(inputs, tuning->algo, &lat, &bw);
   return ret;
 }
