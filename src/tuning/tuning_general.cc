@@ -8,6 +8,10 @@
 #include "cost_model.h"
 #include "nccl_tuner.h"
 #include "comm.h"
+#include "cudawrap.h"
+#include "channel.h"
+#include "platforms/platforms.h"
+#include "coll_sizes.h"
 
 NCCL_PARAM(Nthreads, "NTHREADS", -2);
 NCCL_PARAM(Ll128Nthreads, "LL128_NTHREADS", -2);
@@ -24,7 +28,9 @@ int ncclTuningGetNsteps(int coll, int nRanks) {
 
 int ncclTuningGetCompCapIndex(struct ncclComm* comm) {
   int minCompCap = comm->minCompCap;
-  if (minCompCap >= 100) {
+  if (RUBIN_AND_LATER(minCompCap)) {
+    return NCCL_RUBIN_COMPCAP_IDX;
+  } else if (minCompCap >= 100) {
     return NCCL_BLACKWELL_COMPCAP_IDX;
   } else if (minCompCap >= 90) {
     return NCCL_HOPPER_COMPCAP_IDX;
@@ -36,11 +42,12 @@ int ncclTuningGetCompCapIndex(struct ncclComm* comm) {
 }
 
 void ncclTuningGetConstantsIndexes(struct ncclComm* comm, int* index1, int* index2) {
-  *index2 = comm->nNodes <= 2 ? comm->nNodes - 1 : 2;
+  if (index2 != nullptr) *index2 = comm->nNodes <= 2 ? comm->nNodes - 1 : 2;
   // LL: for single node, we look at GPU type; for multi-node, we look at CPU type
-  *index1 = comm->nNodes == 1 ? ncclTuningGetCompCapIndex(comm) :
-            (comm->cpuVendor == NCCL_TOPO_CPU_VENDOR_AMD || comm->cpuVendor == NCCL_TOPO_CPU_VENDOR_MIXED) ? 1 :
-                                                                                                             0;
+  if (index1 != nullptr)
+    *index1 = comm->nNodes == 1 ? ncclTuningGetCompCapIndex(comm) :
+              (comm->cpuVendor == NCCL_TOPO_CPU_VENDOR_AMD || comm->cpuVendor == NCCL_TOPO_CPU_VENDOR_MIXED) ? 1 :
+                                                                                                               0;
 }
 
 void ncclTuningGetHwIndexes(struct ncclComm* comm, int a, int* intraHw, int* interHw) {
@@ -49,7 +56,7 @@ void ncclTuningGetHwIndexes(struct ncclComm* comm, int a, int* intraHw, int* int
   if (interHw != nullptr) *interHw = comm->nNodes == 1 ? intra : NCCL_HW_NET;
 }
 
-float ncclTuningGetTime(struct ncclTuningInput_t* const inputs, int a, float* lat, float* bw) {
+float ncclTuningGetTime(struct ncclTuningInput_t* const inputs, int a, float lat /* usec */, float bw /* GB/s */) {
   int latCount = a == NCCL_ALGO_RING ? inputs->numPipeOps : DIVUP(inputs->numPipeOps, NCCL_MAX_DEV_WORK_BATCH_COLLS);
 
   // Relegate fp8 reduction trees of sufficient depth that they incur precision loss
@@ -61,7 +68,10 @@ float ncclTuningGetTime(struct ncclTuningInput_t* const inputs, int a, float* la
     }
   }
 
-  return (*lat * latCount + inputs->nBytes / (1000 * (*bw))) * precision_ratio;
+  size_t nBytes = ncclTuningGeneralBytes(inputs);
+  float time = lat * latCount * precision_ratio;
+  if (bw > 0) time += nBytes / (1000 * bw) * precision_ratio;
+  return time;
 }
 
 static int ncclTuningGetNthreads(const char* name, int env, int min, int max, int def) {
@@ -93,7 +103,9 @@ ncclResult_t ncclTuningSetThreadThresholds(struct ncclComm* comm) {
     comm->tuningContext.maxThreads[NCCL_ALGO_COLLNET_CHAIN][NCCL_PROTO_SIMPLE] =
       comm->tuningContext.maxThreads[NCCL_ALGO_NVLS][NCCL_PROTO_SIMPLE] =
         comm->tuningContext.maxThreads[NCCL_ALGO_NVLS_TREE][NCCL_PROTO_SIMPLE] = NCCL_MAX_NTHREADS;
-  comm->tuningContext.maxThreads[NCCL_ALGO_PAT][NCCL_PROTO_SIMPLE] = NCCL_MAX_NTHREADS;
+  // For one RPN PAT, only data workers (NCCL_PAT_NWORKERS) count toward the max thread threshold. Add the algorithm warp at launch.
+  comm->tuningContext.maxThreads[NCCL_ALGO_PAT][NCCL_PROTO_SIMPLE] =
+    comm->isOneRPN ? NCCL_PAT_NWORKERS : NCCL_MAX_NTHREADS;
   comm->tuningContext.maxThreads[NCCL_ALGO_RING][NCCL_PROTO_LL] =
     comm->tuningContext.maxThreads[NCCL_ALGO_TREE][NCCL_PROTO_LL] =
       ncclTuningGetNthreads("NCCL_NTHREADS", ncclParamNthreads(), 2 * WARP_SIZE, NCCL_LL_MAX_NTHREADS,
@@ -138,16 +150,19 @@ ncclResult_t ncclTuningSetThreadThresholds(struct ncclComm* comm) {
   return ncclSuccess;
 }
 
-ncclResult_t ncclTuningGetChannels(struct ncclTuningInput_t* const input, struct ncclTuningResult_t* const result) {
+ncclResult_t ncclTuningGetChannels(struct ncclTuningInput_t* const input, struct ncclTuningResult_t* const result,
+                                   bool forceMaxTreeThreads) {
   int nc = input->comm->nChannels;
+  ncclTuningPlatformChannelTuning(input, result, &nc);
   int nt = input->comm->tuningContext.maxThreads[result->algo][result->proto];
   int threadThreshold = input->comm->tuningContext.threadThresholds[result->algo][result->proto];
+  size_t nBytes = ncclTuningGeneralBytes(input);
   if (result->algo == NCCL_ALGO_COLLNET_DIRECT) {
     // CollNet channel tuning
     int ncSwitch = 16;
     bool flag = true;
     while (ncSwitch >= 1 && flag) {
-      while ((flag = input->nBytes < nc * nt * input->comm->channels[0].collnetDirect.nHeads * threadThreshold) &&
+      while ((flag = nBytes < nc * nt * input->comm->channels[0].collnetDirect.nHeads * threadThreshold) &&
              nc > ncSwitch) {
         if (nc == ncSwitch + ncSwitch / 2) threadThreshold /= 2;
         nc--;
@@ -166,7 +181,7 @@ ncclResult_t ncclTuningGetChannels(struct ncclTuningInput_t* const input, struct
     nc = input->comm->nvlsChannels;
   } else {
     // Ring/Tree/one-RPN PAT channel tuning
-    while (input->nBytes < nc * nt * threadThreshold) {
+    while (nBytes < nc * nt * threadThreshold) {
       if (nc >= 2) nc--;
       else break;
     }
@@ -174,7 +189,7 @@ ncclResult_t ncclTuningGetChannels(struct ncclTuningInput_t* const input, struct
 
   if (result->algo != NCCL_ALGO_NVLS && result->algo != NCCL_ALGO_NVLS_TREE &&
       result->algo != NCCL_ALGO_COLLNET_DIRECT) {
-    while (input->nBytes < nc * nt * threadThreshold) {
+    while (nBytes < nc * nt * threadThreshold) {
       if (nt % 128 == 0) nt /= 2;
       else break;
     }
@@ -185,8 +200,12 @@ ncclResult_t ncclTuningGetChannels(struct ncclTuningInput_t* const input, struct
     if (result->algo == NCCL_ALGO_TREE) nt += 4 * WARP_SIZE;
   }
   nt = nt / WARP_SIZE < 3 ? 3 * WARP_SIZE : nt;
-  if (result->algo == NCCL_ALGO_TREE) nt = NCCL_MAX_NTHREADS; // Tree now uses all threads always.
-  if (result->algo == NCCL_ALGO_PAT) nt = NCCL_MAX_NTHREADS;
+  if (result->algo == NCCL_ALGO_TREE && forceMaxTreeThreads) nt = NCCL_MAX_NTHREADS;
+  if (result->algo == NCCL_ALGO_PAT) {
+    // Multi-RPN PAT also runs NVLS gather/scatter workers and puts its algo thread on the last tid,
+    // so it needs the full block. One-RPN PAT only needs NCCL_PAT_NTHREADS.
+    nt = input->comm->isOneRPN ? NCCL_PAT_NTHREADS : NCCL_MAX_NTHREADS;
+  }
   if (result->maxChannels > 0 && result->maxChannels < nc) {
     nc = result->maxChannels;
   } else {
@@ -220,5 +239,233 @@ ncclResult_t ncclTuningExpandId(int tuningId, int* algo, int* proto, int* symKer
     if (ceMethodId == nullptr) return ncclInvalidUsage;
     *ceMethodId = tuningId - NCCL_TUNING_CE_METHOD_ID_OFFSET;
   }
+  return ncclSuccess;
+}
+
+// Model one collective on an otherwise empty plan. Aggregation can move a
+// task's starting channel and changes the traffic budget shared by the plan.
+int ncclTuningGetActiveChannels(struct ncclTuningInput_t* const input, const struct ncclTuningResult_t* result) {
+  int maxChannels = result->maxChannels > 0 ? result->maxChannels : result->nChannels;
+  maxChannels = ncclClampChannels(maxChannels, input->minCTAs, input->maxCTAs);
+
+  int isCollnet = result->algo == NCCL_ALGO_COLLNET_CHAIN || result->algo == NCCL_ALGO_COLLNET_DIRECT ||
+                  (result->algo == NCCL_ALGO_NVLS && input->comm->nNodes > 1);
+  int isNvls = result->algo == NCCL_ALGO_NVLS || result->algo == NCCL_ALGO_NVLS_TREE ||
+               (result->algo == NCCL_ALGO_PAT && !input->comm->isOneRPN);
+  maxChannels = std::min(maxChannels, ncclCommNMaxChannels(input->comm, isCollnet, isNvls));
+
+  if (maxChannels <= 0 || input->count == 0) return 0;
+
+  int trafficPerByte = ncclFuncTrafficPerByte(input->func, input->comm->nRanks);
+  if (result->proto == NCCL_PROTO_LL) trafficPerByte *= 4;
+
+  size_t elementSize = ncclTypeSize(input->datatype);
+  size_t trafficBytes = std::max(ncclMinTrafficPerChannel, input->count * elementSize * trafficPerByte);
+  size_t trafficPerChannel = ncclCollTrafficPerChannel(trafficBytes, maxChannels);
+  return ncclComputeCollChannelLayout(input->count, elementSize, trafficPerByte, trafficPerChannel,
+                                      /*currentTraffic=*/0, /*channelId=*/0, maxChannels)
+    .nChannels;
+}
+
+static ncclResult_t ncclChunkingNVLSTreeTuning(struct ncclComm* comm, int nChannels, size_t nBytes, ncclFunc_t func,
+                                               int algo, int proto, int chunkSteps, int regBufType,
+                                               /* in/out */ int* chunkSize, int* maxChunkSize, int* stepSize) {
+  // Use uint64_t so that concurrentOps*chunkSize*X does not overflow.
+  // However, nChannels * comm->channels[0].nvls.nHeads should easily fit in 32 bits.
+  // coverity[overflow_before_widen]
+  uint64_t concurrentOps = nChannels * comm->channels[0].nvls.nHeads;
+  if ((nBytes < (32 * (concurrentOps * *chunkSize))) && (*chunkSize > 262144)) *chunkSize = 262144;
+  if ((nBytes < (16 * (concurrentOps * *chunkSize))) && (*chunkSize > 131072)) *chunkSize = 131072;
+  if ((nBytes < (4 * (concurrentOps * *chunkSize))) && (*chunkSize > 65536)) *chunkSize = 65536;
+  if ((nBytes < (1 * (concurrentOps * *chunkSize))) && (*chunkSize > 32768)) *chunkSize = 32768;
+  int ratio = 1;
+  // Account for using multiple NICs on VR.
+  if (comm->cpuArch == NCCL_TOPO_CPU_ARCH_ARM && RUBIN_AND_LATER(comm->minCompCap)) ratio = 2;
+  *chunkSize = std::min({comm->nvlsChunkSize, comm->nvlsTreeMaxChunkSize, ratio * *chunkSize});
+
+  return ncclSuccess;
+}
+
+static ncclResult_t ncclChunkingNVLSTuning(struct ncclComm* comm, int nChannels, size_t nBytes, ncclFunc_t func,
+                                           int algo, int proto, int chunkSteps, int regBufType, bool nvlsTmaScatter,
+                                           /* in/out */ int* chunkSize, int* maxChunkSize, int* stepSize) {
+  if ((regBufType & NCCL_NVLS_REG_BUFFER) && (func == ncclFuncAllGather || func == ncclFuncReduceScatter)) {
+    *chunkSize = comm->buffSizes[NCCL_PROTO_SIMPLE] / NCCL_STEPS;
+  } else {
+    int maxChunkSize = comm->nvlsChunkSize;
+    if (comm->nNodes > 1 &&
+        comm->tuningContext.generalBandwidths[ncclFuncAllReduce][NCCL_ALGO_NVLS][NCCL_PROTO_SIMPLE] < 150) {
+      maxChunkSize = 32768;
+    }
+    if (*chunkSize > maxChunkSize) *chunkSize = maxChunkSize;
+    // Use uint64_t so that concurrentOps*chunkSize*X does not overflow.
+    // However, nChannels * comm->channels[0].nvls.nHeads should easily fit in 32 bits.
+    // coverity[overflow_before_widen]
+    int nHeads = comm->channels[0].nvls.nHeads;
+    uint64_t concurrentOps = nChannels * nHeads;
+    if (!nvlsTmaScatter) {
+      if ((nBytes < (64 * (concurrentOps * *chunkSize))) && (*chunkSize > 65536)) *chunkSize = 65536;
+      if ((nBytes < (8 * (concurrentOps * *chunkSize))) && (*chunkSize > 32768)) *chunkSize = 32768;
+      if ((nBytes < (2 * (concurrentOps * *chunkSize))) && (*chunkSize > 16384)) *chunkSize = 16384;
+    }
+  }
+
+  return ncclSuccess;
+}
+
+static ncclResult_t ncclChunkingCollnetChainTuning(struct ncclComm* comm, int nChannels, size_t nBytes, ncclFunc_t func,
+                                                   int algo, int proto, int chunkSteps, int regBufType,
+                                                   /* in/out */ int* chunkSize, int* maxChunkSize, int* stepSize) {
+  *stepSize = comm->buffSizes[NCCL_PROTO_SIMPLE] / NCCL_STEPS;
+  *chunkSize = std::min(256 * 1024, *stepSize * chunkSteps);
+  while (nBytes / (nChannels * *chunkSize) < comm->channels[0].collnetChain.depth * 64 && *chunkSize > 131072) {
+    *chunkSize /= 2;
+  }
+  while (nBytes / (nChannels * *chunkSize) < comm->channels[0].collnetChain.depth * 8 && *chunkSize > 65536) {
+    *chunkSize /= 2;
+  }
+  while (nBytes / (nChannels * *chunkSize) < comm->channels[0].collnetChain.depth && *chunkSize > 32768)
+    *chunkSize /= 2;
+
+  return ncclSuccess;
+}
+
+static ncclResult_t ncclChunkingCollnetDirectTuning(struct ncclComm* comm, int nChannels, size_t nBytes,
+                                                    ncclFunc_t func, int algo, int proto, int chunkSteps,
+                                                    int regBufType, /* in/out */ int* chunkSize, int* maxChunkSize,
+                                                    int* stepSize) {
+  // Optimize chunkSize / nSteps
+  while (nBytes / (nChannels * comm->channels[0].collnetDirect.nHeads * *chunkSize) <
+           comm->channels[0].collnetDirect.depth * 64 &&
+         *chunkSize > 131072) {
+    *chunkSize /= 2;
+  }
+  while (nBytes / (nChannels * comm->channels[0].collnetDirect.nHeads * *chunkSize) <
+           comm->channels[0].collnetDirect.depth * 8 &&
+         *chunkSize > 65536) {
+    *chunkSize /= 2;
+  }
+  while (nBytes / (nChannels * comm->channels[0].collnetDirect.nHeads * *chunkSize) <
+           comm->channels[0].collnetDirect.depth * 8 &&
+         *chunkSize > 32768) {
+    *chunkSize /= 2;
+  }
+  return ncclSuccess;
+}
+
+static ncclResult_t ncclChunkingTreeTuning(struct ncclComm* comm, int nChannels, size_t nBytes, ncclFunc_t func,
+                                           int algo, int proto, int chunkSteps, int regBufType,
+                                           /* in/out */ int* chunkSize, int* maxChunkSize, int* stepSize) {
+  if (proto == NCCL_PROTO_LL128) {
+    int nNodes = comm->nNodes;
+    float ppn = comm->nRanks / (float)nNodes;
+    float nstepsLL128 = 1 + log2i(nNodes) + 0.1 * ppn;
+    // Yes, we are OK with the division on the left side of the < operand being integer.
+    // coverity[integer_division]
+    while (nBytes / (nChannels * *chunkSize) < nstepsLL128 * 64 / ppn && *chunkSize > 131072) *chunkSize /= 2;
+    // coverity[integer_division]
+    while (nBytes / (nChannels * *chunkSize) < nstepsLL128 * 16 / ppn && *chunkSize > 32768) *chunkSize /= 2;
+  }
+  return ncclSuccess;
+}
+
+static ncclResult_t ncclChunkingPATTuning(struct ncclComm* comm, int nChannels, size_t nBytes, ncclFunc_t func,
+                                          int algo, int proto, int chunkSteps, int regBufType,
+                                          /* in/out */ int* chunkSize, int* maxChunkSize, int* stepSize) {
+  switch (func) {
+  case ncclFuncAllGather:
+    while (*chunkSize * nChannels * 32 > nBytes && *chunkSize > 65536) *chunkSize /= 2;
+    break;
+  case ncclFuncReduceScatter:
+    while (*chunkSize * nChannels * 16 > nBytes && *chunkSize > 65536) *chunkSize /= 2;
+    break;
+  default:
+    break;
+  }
+  return ncclSuccess;
+}
+
+static ncclResult_t ncclChunkingAlgoTuning(struct ncclComm* comm, int nChannels, size_t nBytes, ncclFunc_t func,
+                                           int algo, int proto, int chunkSteps, int regBufType, bool nvlsTmaScatter,
+                                           /* in/out */ int* chunkSize, int* maxChunkSize, int* stepSize) {
+  switch (algo) {
+  case NCCL_ALGO_COLLNET_CHAIN:
+    return ncclChunkingCollnetChainTuning(comm, nChannels, nBytes, func, algo, proto, chunkSteps, regBufType, chunkSize,
+                                          maxChunkSize, stepSize);
+  case NCCL_ALGO_COLLNET_DIRECT:
+    return ncclChunkingCollnetDirectTuning(comm, nChannels, nBytes, func, algo, proto, chunkSteps, regBufType,
+                                           chunkSize, maxChunkSize, stepSize);
+  case NCCL_ALGO_TREE:
+    return ncclChunkingTreeTuning(comm, nChannels, nBytes, func, algo, proto, chunkSteps, regBufType, chunkSize,
+                                  maxChunkSize, stepSize);
+  case NCCL_ALGO_PAT:
+    return ncclChunkingPATTuning(comm, nChannels, nBytes, func, algo, proto, chunkSteps, regBufType, chunkSize,
+                                 maxChunkSize, stepSize);
+  case NCCL_ALGO_NVLS:
+    return ncclChunkingNVLSTuning(comm, nChannels, nBytes, func, algo, proto, chunkSteps, regBufType, nvlsTmaScatter,
+                                  chunkSize, maxChunkSize, stepSize);
+  case NCCL_ALGO_NVLS_TREE:
+    return ncclChunkingNVLSTreeTuning(comm, nChannels, nBytes, func, algo, proto, chunkSteps, regBufType, chunkSize,
+                                      maxChunkSize, stepSize);
+  default:
+    break;
+  }
+  return ncclSuccess;
+}
+
+static ncclResult_t ncclChunkingPluginTuning(struct ncclComm* comm, int nChannels, size_t nBytes, ncclFunc_t func,
+                                             int algo, int proto, int chunkSteps, int regBufType,
+                                             /* in/out */ int* chunkSize, int* maxChunkSize, int* stepSize) {
+  if (comm->tuner != nullptr && comm->tuner->getChunkSize != nullptr) {
+    size_t tunerChunkSize = *chunkSize;
+    NCCLCHECK(comm->tuner->getChunkSize(comm->tunerContext, func, nBytes, algo, proto, nChannels, &tunerChunkSize));
+    if (tunerChunkSize > (size_t)*maxChunkSize) {
+      INFO(NCCL_TUNING, "%s: tuner chunk size %zu exceeds buffer max %d, clamping", ncclFuncToString(func),
+           tunerChunkSize, *maxChunkSize);
+      tunerChunkSize = *maxChunkSize;
+    }
+    *chunkSize = (int)tunerChunkSize;
+  }
+  return ncclSuccess;
+}
+
+static ncclResult_t ncclChunkingCorrectnessEnforcement(struct ncclComm* comm, int nChannels, size_t nBytes,
+                                                       ncclFunc_t func, int algo, int proto, int chunkSteps,
+                                                       int regBufType, /* in/out */ int* chunkSize, int* maxChunkSize,
+                                                       int* stepSize) {
+  // Multi-RPN PAT stages through the NVLS FIFO, so the per-step chunk
+  // must fit a single NVLS slot (nvlsChunkSize).
+  if ((func == ncclFuncAllGather || func == ncclFuncReduceScatter) && algo == NCCL_ALGO_PAT && !comm->isOneRPN &&
+      comm->nvlsChunkSize > 0) {
+    *chunkSize = std::min(comm->nvlsChunkSize, *chunkSize);
+  }
+  return ncclSuccess;
+}
+
+ncclResult_t ncclTuningComputeChunkSize(struct ncclComm* comm, int nChannels, size_t nBytes, ncclFunc_t func, int algo,
+                                        int proto, int chunkSteps, int regBufType, bool nvlsTmaScatter,
+                                        /*outputs*/ int* outChunkSize, int* outChunkSteps, int* outStepSize) {
+  if ((unsigned)proto >= NCCL_NUM_PROTOCOLS) {
+    WARN("Invalid Protocol %d", proto);
+    return ncclInternalError;
+  }
+  size_t grainSize = ncclProtoGrainSize(proto);
+  int stepSize = comm->buffSizes[proto] / NCCL_STEPS;
+  chunkSteps = ncclGetChunkSteps(proto, algo, chunkSteps);
+  int chunkSize = ncclGetChunkSize(proto, stepSize, chunkSteps);
+  // Buffer-based ceiling; plugins may increase chunk size up to this limit.
+  int bufferMaxChunkSize = chunkSize;
+
+  NCCLCHECK(ncclChunkingAlgoTuning(comm, nChannels, nBytes, func, algo, proto, chunkSteps, regBufType, nvlsTmaScatter,
+                                   &chunkSize, &bufferMaxChunkSize, &stepSize));
+  NCCLCHECK(ncclChunkingPluginTuning(comm, nChannels, nBytes, func, algo, proto, chunkSteps, regBufType, &chunkSize,
+                                     &bufferMaxChunkSize, &stepSize));
+  NCCLCHECK(ncclChunkingCorrectnessEnforcement(comm, nChannels, nBytes, func, algo, proto, chunkSteps, regBufType,
+                                               &chunkSize, &bufferMaxChunkSize, &stepSize));
+
+  *outChunkSize = chunkSize / grainSize * grainSize; // align chunkSize to multiple grainSize
+  *outChunkSteps = chunkSteps;
+
+  *outStepSize = stepSize;
   return ncclSuccess;
 }

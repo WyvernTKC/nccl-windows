@@ -27,6 +27,11 @@ ncclResult_t ncclRmaProxyPutBuildOp(struct ncclComm* comm, struct ncclRmaProxyCt
                                     bool persistent, struct ncclDevrWindow* srcWin, size_t srcOff,
                                     struct ncclDevrWindow* peerWin, size_t peerOff, size_t size, int peer,
                                     int signalIdx, ncclSignalMode_t signalMode, struct ncclRmaPutSignalOp* op) {
+  // validate that the given peer is on this context's rail
+  int railPeer;
+  NCCLCHECK(ncclRmaProxyWorldToPeer(rmaProxyCtx, peer, &railPeer));
+  TRACE(NCCL_COLL, "Rank %d ctx %d worldRank %d railPeer %d", comm->rank, ctx, peer, railPeer);
+
   op->srcOff = ncclDevrGetWinOffset(srcWin) + srcOff;
   // Data-window MR handles are stored per rmaComm (rmaHostWins[0..rmaCommCount)), so
   // index them by collCommIdx. The signal handle below uses rmaProxyCtx's own buffer.
@@ -39,10 +44,17 @@ ncclResult_t ncclRmaProxyPutBuildOp(struct ncclComm* comm, struct ncclRmaProxyCt
 
   if (signalMode == NCCL_SIGNAL_NONE) {
     op->signal.op = 0;
-  } else if (signalMode == NCCL_SIGNAL) {
+  } else if (signalMode == NCCL_SIGNAL_HOST) {
     op->signal.op = NCCL_NET_SIGNAL_OP_ADD;
     op->signal.offset = ncclRmaSignalOffset(comm->nRanks, signalIdx, comm->rank);
     op->signal.signalMhandle = persistent ? rmaProxyCtx->cpuAccessSignalsMhandle : rmaProxyCtx->signalsMhandle;
+    op->signal.val = 1;
+  } else {
+    // The consumer is a kernel polling its own memory, so unlike the host
+    // protocol above this does not depend on whether the producer was captured.
+    op->signal.op = NCCL_NET_SIGNAL_OP_ADD;
+    op->signal.offset = rmaProxyCtx->kernelSignalsOffset + ncclRmaSignalOffset(comm->nRanks, signalIdx, comm->rank);
+    op->signal.signalMhandle = rmaProxyCtx->signalsMhandle;
     op->signal.val = 1;
   }
   return ncclSuccess;
@@ -263,13 +275,15 @@ static ncclResult_t ncclRmaProxyDestroyDescPersistent(struct ncclComm* comm, str
   return ncclSuccess;
 }
 
-// Destroy a descriptor.
+// Destroy a descriptor. Captured descriptors own their sequence allocations
+// even when they are not attached to a kernel plan.
 ncclResult_t ncclRmaProxyDestroyDesc(struct ncclComm* comm, struct ncclRmaProxyDesc** desc) {
   ncclResult_t ret;
-  if ((*desc)->persistPlan == nullptr) {
-    ret = ncclRmaProxyDestroyDescNonPersistent(*desc);
-  } else {
+  bool ownsSeq = (*desc)->persistPlan != nullptr || (*desc)->reclaimToken != nullptr || (*desc)->captured;
+  if (ownsSeq) {
     ret = ncclRmaProxyDestroyDescPersistent(comm, *desc);
+  } else {
+    ret = ncclRmaProxyDestroyDescNonPersistent(*desc);
   }
   *desc = nullptr;
   return ret;
@@ -504,17 +518,44 @@ ncclResult_t ncclRmaProxyPutGroupDoneParams(struct ncclRmaProxyDesc* desc, CUstr
   return ncclSuccess;
 }
 
-// Returns the number of stream-batch memops waitSignal will emit for the descriptor
-int ncclRmaProxyWaitNumStreamOps(const struct ncclRmaProxyDesc* desc) {
+// Returns the number of stream-batch memops the wait's start phase emits.
+// A persistent wait is serviced by the proxy, which has to be told to start
+// polling; a non-persistent wait is a plain GPU-side poll with nothing to start.
+int ncclRmaProxyWaitStartNumOps(const struct ncclRmaProxyDesc* desc) {
   bool persistent = (desc->persistPlan != nullptr) || desc->captured;
-  return persistent ? 3 : desc->waitSignal.npeers;
+  return persistent ? 1 : 0;
 }
 
-// Fill stream-batch memop params for a wait-signal descriptor.
-ncclResult_t ncclRmaProxyWaitParams(struct ncclRmaProxyCtx* rmaProxyCtx, struct ncclRmaProxyDesc* desc,
-                                    CUstreamBatchMemOpParams* params) {
+// Fill the stream-batch memop param that tells the proxy to start polling.
+ncclResult_t ncclRmaProxyWaitStartParams(struct ncclRmaProxyDesc* desc, CUstreamBatchMemOpParams* params) {
   if (desc->rmaDescType != ncclRmaDescTypeWaitSignal) {
-    WARN("ncclRmaProxyWaitParams: descriptor is not a wait-signal type (%d)", desc->rmaDescType);
+    WARN("ncclRmaProxyWaitStartParams: descriptor is not a wait-signal type (%d)", desc->rmaDescType);
+    return ncclInternalError;
+  }
+
+  bool persistent = (desc->persistPlan != nullptr) || desc->captured;
+  if (!persistent) return ncclSuccess;
+
+  params[0].writeValue.operation = CU_STREAM_MEM_OP_WRITE_VALUE_64;
+  params[0].writeValue.address = (CUdeviceptr)desc->readySeqDev;
+  params[0].writeValue.value = desc->opSeq;
+  params[0].writeValue.flags = CU_STREAM_WRITE_VALUE_DEFAULT;
+  return ncclSuccess;
+}
+
+// Returns the number of stream-batch memops the wait's done phase emits.
+int ncclRmaProxyWaitDoneNumOps(const struct ncclRmaProxyDesc* desc) {
+  bool persistent = (desc->persistPlan != nullptr) || desc->captured;
+  return persistent ? 2 : desc->waitSignal.npeers;
+}
+
+// Fill stream-batch memop params that block the stream until the wait completes.
+// For non-persistent descriptors this consumes the context's expected-signal
+// counters, so calls must follow the order the batches are emitted in.
+ncclResult_t ncclRmaProxyWaitDoneParams(struct ncclRmaProxyCtx* rmaProxyCtx, struct ncclRmaProxyDesc* desc,
+                                        CUstreamBatchMemOpParams* params) {
+  if (desc->rmaDescType != ncclRmaDescTypeWaitSignal) {
+    WARN("ncclRmaProxyWaitDoneParams: descriptor is not a wait-signal type (%d)", desc->rmaDescType);
     return ncclInternalError;
   }
 
@@ -535,22 +576,30 @@ ncclResult_t ncclRmaProxyWaitParams(struct ncclRmaProxyCtx* rmaProxyCtx, struct 
       params[i].waitValue.flags = CU_STREAM_WAIT_VALUE_GEQ;
     }
   } else {
-    params[0].writeValue.operation = CU_STREAM_MEM_OP_WRITE_VALUE_64;
-    params[0].writeValue.address = (CUdeviceptr)desc->readySeqDev;
-    params[0].writeValue.value = desc->opSeq;
-    params[0].writeValue.flags = CU_STREAM_WRITE_VALUE_DEFAULT;
+    params[0].waitValue.operation = CU_STREAM_MEM_OP_WAIT_VALUE_64;
+    params[0].waitValue.address = (CUdeviceptr)desc->doneSeqDev;
+    params[0].waitValue.value = desc->opSeq;
+    params[0].waitValue.flags = CU_STREAM_WAIT_VALUE_GEQ;
 
-    params[1].waitValue.operation = CU_STREAM_MEM_OP_WAIT_VALUE_64;
-    params[1].waitValue.address = (CUdeviceptr)desc->doneSeqDev;
-    params[1].waitValue.value = desc->opSeq;
-    params[1].waitValue.flags = CU_STREAM_WAIT_VALUE_GEQ;
-
-    params[2].writeValue.operation = CU_STREAM_MEM_OP_WRITE_VALUE_64;
-    params[2].writeValue.address = (CUdeviceptr)desc->doneSeqDev;
-    params[2].writeValue.value = 0;
-    params[2].writeValue.flags = CU_STREAM_WRITE_VALUE_DEFAULT;
+    params[1].writeValue.operation = CU_STREAM_MEM_OP_WRITE_VALUE_64;
+    params[1].writeValue.address = (CUdeviceptr)desc->doneSeqDev;
+    params[1].writeValue.value = 0;
+    params[1].writeValue.flags = CU_STREAM_WRITE_VALUE_DEFAULT;
   }
+  return ncclSuccess;
+}
 
+// Returns the number of stream-batch memops waitSignal will emit for the descriptor
+int ncclRmaProxyWaitNumStreamOps(const struct ncclRmaProxyDesc* desc) {
+  return ncclRmaProxyWaitStartNumOps(desc) + ncclRmaProxyWaitDoneNumOps(desc);
+}
+
+// Fill stream-batch memop params for a whole wait-signal descriptor.
+ncclResult_t ncclRmaProxyWaitParams(struct ncclRmaProxyCtx* rmaProxyCtx, struct ncclRmaProxyDesc* desc,
+                                    CUstreamBatchMemOpParams* params) {
+  int nStart = ncclRmaProxyWaitStartNumOps(desc);
+  NCCLCHECK(ncclRmaProxyWaitStartParams(desc, params));
+  NCCLCHECK(ncclRmaProxyWaitDoneParams(rmaProxyCtx, desc, params + nStart));
   return ncclSuccess;
 }
 
@@ -577,9 +626,9 @@ ncclResult_t ncclRmaProxyPutLaunch(struct ncclComm* comm, struct ncclKernelPlan*
   struct ncclRmaProxyDesc** descs = nullptr;
   struct ncclRmaProxyCtx** descCtxs = nullptr;  // per-desc context: tasks may span contexts
   CUstreamBatchMemOpParams* batchParams = nullptr;
-  NCCLCHECK(ncclCalloc(&descs, nRmaTasksProxy));
-  NCCLCHECK(ncclCalloc(&descCtxs, nRmaTasksProxy));
-  NCCLCHECK(ncclCalloc(&batchParams, opsPerTask * nRmaTasksProxy));
+  NCCLCHECKGOTO(ncclCalloc(&descs, nRmaTasksProxy), ret, fail);
+  NCCLCHECKGOTO(ncclCalloc(&descCtxs, nRmaTasksProxy), ret, fail);
+  NCCLCHECKGOTO(ncclCalloc(&batchParams, opsPerTask * nRmaTasksProxy), ret, fail);
 
   // Phase 1: build all descriptors and fill all stream-batch memop params up front.
   // Tasks in this plan may belong to different contexts; each desc is built on its
@@ -688,7 +737,7 @@ ncclResult_t ncclRmaProxyWaitLaunch(struct ncclComm* comm, struct ncclKernelPlan
     goto invalid_task;
   }
 
-  if (task->signalMode == NCCL_SIGNAL) {
+  if (task->signalMode == NCCL_SIGNAL_HOST) {
     NCCLCHECKGOTO(ncclCalloc(&desc, 1), ret, fail);
     NCCLCHECKGOTO(ncclRmaProxyWaitDescFromTask(comm, rmaProxyCtx, plan, task, desc), ret, fail);
 
@@ -781,4 +830,62 @@ ncclResult_t ncclRmaProxyReclaimPlan(struct ncclComm* comm, struct ncclKernelPla
   }
 
   return ncclSuccess;
+}
+
+// Free captured descriptors tagged with token. The proxy thread is paused so
+// the persistent queues are not being traversed. The proxy is resumed even
+// when a descriptor fails to free.
+ncclResult_t ncclRmaProxyReclaimDesc(struct ncclComm* comm, struct ncclRmaProxyReclaimToken* token) {
+  struct ncclRmaProxyState* proxyState = &comm->rmaState.rmaProxyState;
+  ncclResult_t ret = ncclSuccess;
+  if (token == nullptr || !proxyState->connected) return ncclSuccess;
+
+  {
+    std::unique_lock<std::mutex> lock(proxyState->mutex);
+    proxyState->rmaProgress = 2;
+    proxyState->cond.notify_one();
+    proxyState->cond.wait(lock, [&] { return proxyState->rmaProgress == 0; });
+  }
+
+  for (int c = 0; c < proxyState->rmaProxyCtxCount && ret == ncclSuccess; c++) {
+    struct ncclRmaProxyCtx* proxyCtx = (struct ncclRmaProxyCtx*)proxyState->rmaProxyCtxs[c];
+    if (proxyCtx == nullptr) continue;
+
+    for (int peer = 0; peer < proxyCtx->comm->nRanks && ret == ncclSuccess; peer++) {
+      struct ncclRmaProxyDesc* prev = nullptr;
+      struct ncclRmaProxyDesc* desc = ncclIntruQueueHead(&proxyCtx->persistentQueues[peer]);
+      while (desc != nullptr && ret == ncclSuccess) {
+        struct ncclRmaProxyDesc* next = desc->next;
+        if (desc->reclaimToken == token) {
+          if (prev == nullptr) {
+            proxyCtx->persistentQueues[peer].head = next;
+            if (next == nullptr) proxyCtx->persistentQueues[peer].tail = nullptr;
+          } else {
+            prev->next = next;
+            if (next == nullptr) proxyCtx->persistentQueues[peer].tail = prev;
+          }
+          ret = ncclRmaProxyDestroyDesc(comm, &desc);
+        } else {
+          prev = desc;
+        }
+        desc = next;
+      }
+    }
+  }
+
+  {
+    std::lock_guard<std::mutex> lock(proxyState->mutex);
+    proxyState->rmaProgress = 1;
+    proxyState->cond.notify_one();
+  }
+  return ret;
+}
+
+// Scheduler callback. args is the reclaim token, which this frees.
+ncclResult_t ncclRmaProxyReclaimDescCallback(struct ncclComm* comm, void* args) {
+  struct ncclRmaProxyReclaimToken* token = (struct ncclRmaProxyReclaimToken*)args;
+  ncclResult_t ret = ncclRmaProxyReclaimDesc(comm, token);
+  if (token != nullptr) token->comm->captureRef -= 1;
+  free(token);
+  return ret;
 }

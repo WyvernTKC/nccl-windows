@@ -18,11 +18,12 @@
 int64_t ncclParamMinCTAs();
 int64_t ncclParamMaxCTAs();
 
-static ncclResult_t preTuningEnqueueRawTask(struct ncclComm* comm, struct ncclRawTask* raw,
-                                            struct ncclTaskTuningInfoQueue* tiq);
+static ncclResult_t prepareTaskTuningInfo(struct ncclComm* comm, struct ncclRawTask* raw,
+                                          struct ncclTaskTuningInfoQueue* tiq);
 
-static ncclResult_t fillCollTuningInput(struct ncclComm* comm, struct ncclRawTaskColl* raw, ncclTuningInput_t* in) {
-  size_t elementSize;
+static ncclResult_t fillCollTuningInput(struct ncclComm* comm, struct ncclRawTaskColl* raw,
+                                        const ncclCollConfig_t* collConfig, ncclTuningInput_t* in) {
+  size_t userElementSize;
   size_t sendbuffSize;
   size_t recvbuffSize;
   struct ncclDevrWindow* sendWin;
@@ -33,32 +34,63 @@ static ncclResult_t fillCollTuningInput(struct ncclComm* comm, struct ncclRawTas
   bool isRecvValid;
 
   in->comm = comm;
-  // disable ce temporarily
-  in->tuningMask = NCCL_TUNING_MASK_SYM_KERNELS | NCCL_TUNING_MASK_GENERAL_KERNELS;
+  in->tuningMask = ncclCommDefaultAlgoMask(comm);
+  in->algSelection = raw->algMask;
+  in->forceAlgSelection = raw->algMask != 0 ? collConfig->forceAlgSelection : 0;
+  // AllGather and Broadcast are counted in bytes from here on, matching the legacy enqueue
+  // path: their device kernels are type agnostic and read the work count as a byte count.
+  // AlltoAll is counted in bytes starting from the new enqueue.
+  // Normalizing the raw task keeps every consumer downstream of pre-tuning in those units.
+  if (raw->func == ncclFuncAllGather || raw->func == ncclFuncBroadcast || raw->func == ncclFuncAlltoAll) {
+    raw->count *= ncclTypeSize(raw->datatype);
+    raw->datatype = ncclInt8;
+  }
   in->func = raw->func;
   in->redOp = raw->opHost;
   in->devRedOp = raw->opDev.op;
   in->datatype = raw->datatype;
   in->count = raw->count;
   in->countMax = raw->count;
+  in->chunkSteps = ncclDefaultChunkStep(raw->func);
+  in->sliceSteps = ncclDefaultSliceStep(raw->func);
   in->nWorks = 1;
   in->numPipeOps = 1;
-  elementSize = ncclTypeSize(in->datatype);
+  userElementSize = ncclTypeSize(raw->datatype);
   // Treat an AllGather as in-place when each rank sends from its own receive slice.
   in->inPlace = in->func == ncclFuncAllGather &&
-                ncclAllGatherIsInPlace(raw->sendbuff, raw->recvbuff, comm->rank, raw->count * elementSize);
-  if (in->func == ncclFuncAllGather || in->func == ncclFuncBroadcast) {
-    in->count *= elementSize;
+                ncclAllGatherIsInPlace(raw->sendbuff, raw->recvbuff, comm->rank, raw->count * userElementSize);
+  if (in->func == ncclFuncAllGather || in->func == ncclFuncBroadcast || in->func == ncclFuncAlltoAll) {
+    in->count *= userElementSize;
     in->datatype = ncclInt8;
     in->countMax = in->count;
-    elementSize = 1;
   }
-  in->nBytes = elementSize * ncclFuncMaxSendRecvCount(in->func, comm->nRanks, in->count);
+  in->nBytes = ncclTypeSize(in->datatype) * in->count;
+
+  NCCLCHECK(ncclGetCollNetSupport(comm, raw, &in->collNetSupport));
 
   NCCLCHECK(ncclDevrFindWindow(comm, raw->sendbuff, &sendWin));
   NCCLCHECK(ncclDevrFindWindow(comm, raw->recvbuff, &recvWin));
+  in->winRegType = ncclSymSendNonregRecvNonreg;
+  in->symHasSysmemSegment = ncclDevrWindowHasSysmemSegment(sendWin) || ncclDevrWindowHasSysmemSegment(recvWin);
+  in->symRecvWin = recvWin;
+  in->symRecvOffset = recvWin ? (uintptr_t)raw->recvbuff - (uintptr_t)recvWin->userPtr : 0;
   if (sendWin != nullptr || recvWin != nullptr) {
     NCCLCHECK(ncclGetSymRegType(sendWin, recvWin, &in->winRegType));
+  }
+  // Symmetric kernels do not support windows that contain host-backed segments.
+  if (ncclDevrWindowHasSysmemSegment(sendWin) || ncclDevrWindowHasSysmemSegment(recvWin)) {
+    in->tuningMask &= ~NCCL_TUNING_MASK_SYM_KERNELS;
+  } else if (comm->p2pCrossClique) {
+    // Communicators that span NVLink cliques cannot use the LSA-based symmetric kernels. The CFT kernels
+    // (AllGather and AlltoAll) use their own teams, so they stay eligible.
+    ncclTuningMask const cftMask = ncclTuningMask(ncclSymkCftKernelMask()) << NCCL_TUNING_SYM_KERNEL_ID_OFFSET;
+    in->tuningMask &= ~(NCCL_TUNING_MASK_SYM_KERNELS & ~cftMask);
+  }
+  // The copy-engine models do not check availability themselves, so keep their entries out of the
+  // selection when no copy-engine route can run this collective.
+  if (!ncclCeAvailable(comm, raw->func, raw->opDev.op, raw->datatype, in->winRegType, sendWin, recvWin) &&
+      !ncclHierCeAvailable(comm, raw->func, raw->opDev.op, raw->datatype, in->winRegType, sendWin, recvWin)) {
+    in->tuningMask &= ~NCCL_TUNING_MASK_CE;
   }
   in->nvlsSupport = ncclNvlsTransportEnabled(comm) &&
                     (ncclNvlsSupported(raw->opDev.op, raw->datatype) || raw->func == ncclFuncAllGather);
@@ -66,20 +98,28 @@ static ncclResult_t fillCollTuningInput(struct ncclComm* comm, struct ncclRawTas
     size_t inputOff = sendWin ? (uintptr_t)raw->sendbuff - (uintptr_t)sendWin->userPtr : (uintptr_t)raw->sendbuff;
     size_t outputOff = recvWin ? (uintptr_t)raw->recvbuff - (uintptr_t)recvWin->userPtr : (uintptr_t)raw->recvbuff;
     in->symAligned16B = (uint32_t(inputOff - outputOff) % 16 == 0);
+    in->symInputAligned16B = inputOff % 16 == 0;
   }
 
-  sendbuffSize = elementSize * ncclFuncSendCount(raw->func, comm->nRanks, raw->count);
-  recvbuffSize = elementSize * ncclFuncRecvCount(raw->func, comm->nRanks, raw->count);
+  // Registration covers the user buffers, whose element type is unchanged by
+  // the byte normalization above.
+  sendbuffSize = userElementSize * ncclFuncSendCount(raw->func, comm->nRanks, raw->count);
+  recvbuffSize = userElementSize * ncclFuncRecvCount(raw->func, comm->nRanks, raw->count);
   NCCLCHECK(ncclRegFind(comm, raw->sendbuff, sendbuffSize, &regSendBuf));
   NCCLCHECK(ncclRegFind(comm, raw->recvbuff, recvbuffSize, &regRecvBuf));
   NCCLCHECK(ncclRegLocalIsValid(regSendBuf, &isSendValid));
   NCCLCHECK(ncclRegLocalIsValid(regRecvBuf, &isRecvValid));
-  in->regBuff = (regSendBuf && regRecvBuf && isSendValid && isRecvValid) ||
-                (ncclCudaGraphValid(comm->planner.capturingGraph) && ncclParamGraphRegister());
-  NCCL_CONFIG_SET(in, minCTAs, ncclParamMinCTAs(), raw->collConfig.minCTAs, comm->config.minCTAs, 1, MAXCHANNELS);
-  NCCL_CONFIG_SET(in, maxCTAs, ncclParamMaxCTAs(), std::min(raw->collConfig.maxCTAs, comm->config.maxCTAs),
-                  comm->config.maxCTAs, 1, MAXCHANNELS);
-  if (in->minCTAs > in->maxCTAs) in->minCTAs = 1;
+  in->captured = ncclCudaGraphValid(comm->planner.capturingGraph);
+  in->regBuff = (regSendBuf && regRecvBuf && isSendValid && isRecvValid) || (in->captured && ncclParamGraphRegister());
+  {
+    bool ctaPolicyEnvOverridden = ncclGetEnvCtaPolicy() != NCCL_CONFIG_UNDEF_INT;
+    NCCL_CONFIG_SET(in, minCTAs, ncclParamMinCTAs(), collConfig->minCTAs, comm->config.minCTAs, 1, MAXCHANNELS);
+    NCCL_CONFIG_SET(in, maxCTAs, ncclParamMaxCTAs(), std::min(collConfig->maxCTAs, comm->config.maxCTAs),
+                    comm->config.maxCTAs, 1, MAXCHANNELS);
+    if (in->minCTAs > in->maxCTAs) in->minCTAs = 1;
+    in->CTAPolicy =
+      ncclCollConfigResolveCTAPolicy(collConfig->CTAPolicy, comm->config.CTAPolicy, ctaPolicyEnvOverridden);
+  }
   return ncclSuccess;
 }
 
@@ -89,7 +129,8 @@ static ncclResult_t fillSendRecvTuningInput(struct ncclComm* comm, struct ncclRa
   bool isValid;
 
   in->comm = comm;
-  in->tuningMask = NCCL_TUNING_MASK_ALL;
+  in->tuningMask = ncclCommDefaultAlgoMask(comm);
+  in->forceAlgSelection = 0;
   in->func = raw->func;
   in->datatype = raw->datatype;
   in->count = raw->count;
@@ -106,7 +147,8 @@ static ncclResult_t fillSendRecvTuningInput(struct ncclComm* comm, struct ncclRa
 
 static ncclResult_t fillRmaTuningInput(struct ncclComm* comm, struct ncclRawTaskRma* raw, ncclTuningInput_t* in) {
   in->comm = comm;
-  in->tuningMask = NCCL_TUNING_MASK_ALL;
+  in->tuningMask = ncclCommDefaultAlgoMask(comm);
+  in->forceAlgSelection = 0;
   in->func = raw->func;
   in->nWorks = 1;
   in->numPipeOps = 1;
@@ -126,123 +168,126 @@ static ncclResult_t fillRmaTuningInput(struct ncclComm* comm, struct ncclRawTask
 }
 
 static ncclResult_t fillAllGatherVTuningInput(struct ncclComm* comm, struct ncclRawTaskAllGatherV* raw,
-                                              ncclTuningInput_t* in) {
-  size_t elementSize = ncclTypeSize(raw->datatype);
-
+                                              const ncclCollConfig_t* collConfig, ncclTuningInput_t* in) {
   in->comm = comm;
-  in->tuningMask = NCCL_TUNING_MASK_ALL;
-  in->func = ncclFuncAllGatherV;
-  in->datatype = raw->datatype;
+  // Only general kernels run an AllGatherV.
+  in->tuningMask = ncclCommDefaultAlgoMask(comm) & NCCL_TUNING_MASK_GENERAL_KERNELS;
+  in->algSelection = raw->algMask;
+  in->forceAlgSelection = raw->algMask != 0 ? collConfig->forceAlgSelection : 0;
+  // AllGatherV uses same tuning as AllGather
+  in->func = ncclFuncAllGather;
+  in->datatype = ncclInt8;
   in->nWorks = 1;
   in->numPipeOps = 1;
   in->count = raw->maxCount;
   in->countMax = raw->maxCount;
-  in->nBytes = raw->maxCount * elementSize;
-  return ncclSuccess;
-}
-
-static ncclResult_t preTuningInitAllGatherVRaw(struct ncclComm* comm, struct ncclRawTask* raw) {
-  struct ncclRawTaskAllGatherV* agv = &raw->allGatherV;
-  int nRanks = comm->nRanks;
-
-  raw->kind = ncclTaskKindAllGatherV;
-  agv->func = ncclFuncAllGatherV;
-  agv->nRanks = nRanks;
-  agv->sendbuff = nullptr;
-  agv->recvbuff = ncclMemoryStackAlloc<void*>(&comm->memScoped, nRanks);
-  agv->counts = ncclMemoryStackAlloc<size_t>(&comm->memScoped, nRanks);
-  agv->maxCount = 0;
-  agv->datatype = ncclInt8;
-  agv->stream = (cudaStream_t)-1; // invalid stream
-  return ncclSuccess;
-}
-
-static bool preTuningAllGatherVRootUsed(struct ncclRawTaskAllGatherV* agv, int root) {
-  return agv->counts[root] != 0;
-}
-
-static ncclResult_t preTuningAddBcastToAllGatherV(struct ncclComm* comm, struct ncclRawTaskAllGatherV* agv,
-                                                  struct ncclRawTaskColl* bcast) {
-  if (bcast->root < 0 || bcast->root >= agv->nRanks) return ncclInvalidArgument;
-
-  agv->stream = bcast->stream;
-  if (bcast->root == comm->rank) agv->sendbuff = bcast->sendbuff;
-  agv->recvbuff[bcast->root] = bcast->recvbuff;
-  size_t count = bcast->count * ncclTypeSize(bcast->datatype);
-  agv->counts[bcast->root] = count;
-  if (count > agv->maxCount) agv->maxCount = count;
-  return ncclSuccess;
-}
-
-static bool preTuningRawTaskPtrEqual(struct ncclRawTask* a, struct ncclRawTask* b) {
-  return a == b;
-}
-
-static bool preTuningBcastFallsBack(struct ncclRawTaskColl* bcast) {
-  // it is temporary and will be improved in the future
-  return true;
-}
-
-static bool preTuningBcastFitsAllGatherV(struct ncclRawTaskAllGatherV* agv, struct ncclRawTaskColl* bcast) {
-  if (bcast->stream != agv->stream) return false;
-  if (preTuningAllGatherVRootUsed(agv, bcast->root)) return false;
-  return true;
-}
-
-static ncclResult_t preTuningRemoveBcastRawFromQueue(
-  struct ncclComm* comm, struct ncclIntruQueue<struct ncclRawTask, &ncclRawTask::next>* bcastQueue,
-  struct ncclRawTask* bcastRaw, bool freeRaw) {
-  ncclIntruQueueDelete(bcastQueue, bcastRaw, preTuningRawTaskPtrEqual);
-  if (freeRaw) ncclMemoryPoolFree(&comm->memPool_ncclRawTask, bcastRaw);
-  return ncclSuccess;
-}
-
-static ncclResult_t preTuningMergeBcastQueue(struct ncclComm* comm,
-                                             struct ncclIntruQueue<struct ncclRawTask, &ncclRawTask::next>* bcastQueue,
-                                             struct ncclTaskTuningInfoQueue* tiq) {
-  while (!ncclIntruQueueEmpty(bcastQueue)) {
-    struct ncclRawTask* agvRaw = nullptr;
-
-    for (struct ncclRawTask* bcastRaw = ncclIntruQueueHead(bcastQueue); bcastRaw != nullptr;) {
-      struct ncclRawTask* next = bcastRaw->next;
-      struct ncclRawTaskColl* bcast = &bcastRaw->coll;
-
-      if (preTuningBcastFallsBack(bcast)) {
-        NCCLCHECK(preTuningEnqueueRawTask(comm, bcastRaw, tiq));
-        NCCLCHECK(preTuningRemoveBcastRawFromQueue(comm, bcastQueue, bcastRaw, /*freeRaw=*/false));
-        bcastRaw = next;
-        continue;
-      }
-
-      if (agvRaw != nullptr && !preTuningBcastFitsAllGatherV(&agvRaw->allGatherV, bcast)) {
-        bcastRaw = next;
-        continue;
-      }
-
-      if (agvRaw == nullptr) {
-        agvRaw = ncclMemoryPoolAlloc<struct ncclRawTask>(&comm->memPool_ncclRawTask, &comm->memPermanent);
-        NCCLCHECK(preTuningInitAllGatherVRaw(comm, agvRaw));
-      }
-      NCCLCHECK(preTuningAddBcastToAllGatherV(comm, &agvRaw->allGatherV, bcast));
-      NCCLCHECK(preTuningRemoveBcastRawFromQueue(comm, bcastQueue, bcastRaw, /*freeRaw=*/true));
-      bcastRaw = next;
-    }
-
-    if (agvRaw != nullptr) {
-      NCCLCHECK(preTuningEnqueueRawTask(comm, agvRaw, tiq));
-    }
+  in->nBytes = raw->maxCount;
+  // The AllGatherV scheduler sizes its chunks from a single step.
+  in->chunkSteps = in->sliceSteps = 1;
+  {
+    bool ctaPolicyEnvOverridden = ncclGetEnvCtaPolicy() != NCCL_CONFIG_UNDEF_INT;
+    NCCL_CONFIG_SET(in, minCTAs, ncclParamMinCTAs(), collConfig->minCTAs, comm->config.minCTAs, 1, MAXCHANNELS);
+    NCCL_CONFIG_SET(in, maxCTAs, ncclParamMaxCTAs(), std::min(collConfig->maxCTAs, comm->config.maxCTAs),
+                    comm->config.maxCTAs, 1, MAXCHANNELS);
+    if (in->minCTAs > in->maxCTAs) in->minCTAs = 1;
+    in->CTAPolicy =
+      ncclCollConfigResolveCTAPolicy(collConfig->CTAPolicy, comm->config.CTAPolicy, ctaPolicyEnvOverridden);
   }
   return ncclSuccess;
 }
 
-static ncclResult_t preTuningEnqueueRawTask(struct ncclComm* comm, struct ncclRawTask* raw,
-                                            struct ncclTaskTuningInfoQueue* tiq) {
+static ncclResult_t initAllGatherVRaw(struct ncclRawTask* raw) {
+  struct ncclRawTaskAllGatherV* agv = &raw->allGatherV;
+
+  raw->kind = ncclTaskKindAllGatherV;
+  raw->collConfig = NCCL_COLLCONFIG_INITIALIZER;
+  raw->collConfig.size = 0;
+  agv->maxCount = 0;
+  agv->stream = (cudaStream_t)-1; // invalid stream
+  agv->algMask = 0;
+  NEW_NOTHROW(agv->bcastTasks, ncclRawTaskAllGatherVBcastMap);
+  return ncclSuccess;
+}
+
+static ncclResult_t addBcastToAllGatherV(struct ncclComm* comm, struct ncclRawTask* agvRaw,
+                                         struct ncclRawTask* bcastRaw) {
+  struct ncclRawTaskAllGatherV* agv = &agvRaw->allGatherV;
+  struct ncclRawTaskColl* bcast = &bcastRaw->coll;
+  size_t count = bcast->count * ncclTypeSize(bcast->datatype);
+  ncclRawTaskAllGatherVBcast contrib;
+
+  if (agv->stream == (cudaStream_t)-1) {
+    agv->stream = bcast->stream;
+    agvRaw->profiler = bcastRaw->profiler;
+  }
+  // Simply use the first bcast's collConfig for now
+  if (bcastRaw->collConfig.size != 0 && agvRaw->collConfig.size == 0) {
+    agvRaw->collConfig = bcastRaw->collConfig;
+    agv->algMask = bcast->algMask != 0 ? bcast->algMask : NCCL_TUNING_MASK_ALL;
+  }
+  if (count > agv->maxCount) agv->maxCount = count;
+  contrib.sendbuff = (void*)bcast->sendbuff;
+  contrib.recvbuff = bcast->recvbuff;
+  contrib.count = count;
+  contrib.launchCompletionEvent = ncclCollConfigGetLaunchCompletionEvent(&bcastRaw->collConfig);
+  contrib.profiler = bcastRaw->profiler;
+  (*agv->bcastTasks)[bcast->root] = contrib;
+  ncclMemoryPoolFree(&comm->memPool_ncclRawTask, bcastRaw);
+  return ncclSuccess;
+}
+
+static ncclResult_t mergeBcastTasks(struct ncclComm* comm, ncclRawTaskBcastQueueMap* bcastQueue,
+                                    struct ncclTaskTuningInfoQueue* tiq) {
+  if (bcastQueue == nullptr) return ncclSuccess;
+
+  // Broadcasts from a single root gain nothing from an AllGatherV. As on the legacy enqueue
+  // path, tune them as regular collectives so they stay eligible for the general (GENK)
+  // broadcast kernels and for NCCL_SYM_KERNEL forcing.
+  int nRoots = 0;
+  for (auto& kv : *bcastQueue) {
+    if (!ncclIntruQueueEmpty(&kv.second)) nRoots++;
+  }
+  if (nRoots <= 1) {
+    for (auto& kv : *bcastQueue) {
+      while (!ncclIntruQueueEmpty(&kv.second)) {
+        NCCLCHECK(prepareTaskTuningInfo(comm, ncclIntruQueueDequeue(&kv.second), tiq));
+      }
+    }
+    bcastQueue->clear();
+    return ncclSuccess;
+  }
+
+  // Each pass builds one AllGatherV by taking a single broadcast from every non-empty root
+  // bucket. Repeat until every bucket is empty.
+  while (!bcastQueue->empty()) {
+    struct ncclRawTask* agvRaw =
+      ncclMemoryPoolAlloc<struct ncclRawTask>(&comm->memPool_ncclRawTask, &comm->memPermanent);
+    NCCLCHECK(initAllGatherVRaw(agvRaw));
+
+    for (auto it = bcastQueue->begin(); it != bcastQueue->end();) {
+      if (ncclIntruQueueEmpty(&it->second)) {
+        it = bcastQueue->erase(it);
+        continue;
+      }
+      struct ncclRawTask* bcastRaw = ncclIntruQueueDequeue(&it->second);
+      NCCLCHECK(addBcastToAllGatherV(comm, agvRaw, bcastRaw));
+      if (ncclIntruQueueEmpty(&it->second)) it = bcastQueue->erase(it);
+      else ++it;
+    }
+
+    NCCLCHECK(prepareTaskTuningInfo(comm, agvRaw, tiq));
+  }
+  return ncclSuccess;
+}
+
+static ncclResult_t prepareTaskTuningInfo(struct ncclComm* comm, struct ncclRawTask* raw,
+                                          struct ncclTaskTuningInfoQueue* tiq) {
   struct ncclTaskTuningInfo* pt = ncclMemoryStackAlloc<struct ncclTaskTuningInfo>(&comm->memScoped);
   pt->raw = raw;
   pt->tuningOut = NCCL_TUNING_RESULT_INIT;
   switch (raw->kind) {
   case ncclTaskKindColl:
-    NCCLCHECK(fillCollTuningInput(comm, &raw->coll, &pt->tuningIn));
+    NCCLCHECK(fillCollTuningInput(comm, &raw->coll, &raw->collConfig, &pt->tuningIn));
     break;
   case ncclTaskKindSendRecv:
     NCCLCHECK(fillSendRecvTuningInput(comm, &raw->sendRecv, &pt->tuningIn));
@@ -251,13 +296,56 @@ static ncclResult_t preTuningEnqueueRawTask(struct ncclComm* comm, struct ncclRa
     NCCLCHECK(fillRmaTuningInput(comm, &raw->rma, &pt->tuningIn));
     break;
   case ncclTaskKindAllGatherV:
-    NCCLCHECK(fillAllGatherVTuningInput(comm, &raw->allGatherV, &pt->tuningIn));
+    NCCLCHECK(fillAllGatherVTuningInput(comm, &raw->allGatherV, &raw->collConfig, &pt->tuningIn));
     break;
   default:
     return ncclInternalError;
   }
   ncclIntruQueueEnqueue(&tiq->queue, pt);
   return ncclSuccess;
+}
+
+bool ncclTaskTuningIsolated(const struct ncclComm* comm, const struct ncclTaskTuningInfo* tInfo) {
+  return tInfo->raw->coll.aggIsolate || tInfo->tuningIn.CTAPolicy != comm->config.CTAPolicy;
+}
+
+bool ncclTaskTuningAggregateCompLess(const struct ncclTaskTuningInfo* a, const struct ncclTaskTuningInfo* b) {
+  const ncclTuningInput_t& x = a->tuningIn;
+  const ncclTuningInput_t& y = b->tuningIn;
+  if (x.func != y.func) return x.func < y.func;
+  if (x.devRedOp != y.devRedOp) return x.devRedOp < y.devRedOp;
+  if (x.datatype != y.datatype) return x.datatype < y.datatype;
+  return x.nBytes < y.nBytes;
+}
+
+size_t ncclTaskTuningAggregate(const struct ncclTaskTuningInfo* const* tasks, size_t nTasks,
+                               ncclTuningInput_t* aggregate) {
+  const ncclTuningInput_t& head = tasks[0]->tuningIn;
+  size_t n = 1;
+
+  // The fields that are not combined below come from the smallest collective.
+  *aggregate = head;
+  while (n < nTasks) {
+    const ncclTuningInput_t& in = tasks[n]->tuningIn;
+    if (in.func != head.func || in.devRedOp != head.devRedOp || in.datatype != head.datatype ||
+        in.nBytes >= 4 * head.nBytes) {
+      break;
+    }
+    aggregate->count += in.count;
+    aggregate->nBytes += in.nBytes;
+    aggregate->countMax = std::max(aggregate->countMax, in.countMax);
+    // The tuning of the aggregate goes to all its collectives, so each of them has to allow it, and
+    // it may rely on registered buffers and on CollNet only when all of them have them. CollNet
+    // support depends on the host reduction, and several of them share a device reduction.
+    aggregate->tuningMask &= in.tuningMask;
+    aggregate->regBuff = aggregate->regBuff && in.regBuff;
+    aggregate->collNetSupport = aggregate->collNetSupport && in.collNetSupport;
+    n++;
+  }
+  aggregate->nWorks = (int)n;
+  // inPlace describes the buffers of a single collective.
+  if (n > 1) aggregate->inPlace = 0;
+  return n;
 }
 
 ncclResult_t ncclTaskPreTuning(struct ncclComm* comm, struct ncclRawTaskQueue* rtq,
@@ -268,8 +356,8 @@ ncclResult_t ncclTaskPreTuning(struct ncclComm* comm, struct ncclRawTaskQueue* r
 
   while (!ncclIntruQueueEmpty(&rtq->genericQueue)) {
     raw = ncclIntruQueueDequeue(&rtq->genericQueue);
-    NCCLCHECK(preTuningEnqueueRawTask(comm, raw, tiq));
+    NCCLCHECK(prepareTaskTuningInfo(comm, raw, tiq));
   }
-  NCCLCHECK(preTuningMergeBcastQueue(comm, &rtq->bcastQueue, tiq));
+  NCCLCHECK(mergeBcastTasks(comm, rtq->bcastQueue, tiq));
   return ncclSuccess;
 }

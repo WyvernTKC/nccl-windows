@@ -65,12 +65,16 @@ struct ncclPeerInfo {
   uint64_t supportedGinTypeBitMask;
   bool crossNicSupport;
   bool rmaPluginAvailable;
+  int rmaRankStride;
   bool cuMemGdrSupport;
   int mloPart; // MLOPart partition index, or -1 if not an MLOPart GPU
   int cudaDriverVersion;
   bool gpuCftMulticastSupport;
   bool gpuCftCountedSupport;
   uint32_t gitVersionHash;
+  bool cuMemHostSupport;
+  uint32_t cftUnicastCliqueId;
+  uint32_t cftMulticastCliqueId;
 };
 
 #define CONNECT_SIZE 256
@@ -93,7 +97,8 @@ struct ncclNvlsUcSegment {
 
 struct ncclNvlsSharedRes {
   int refCount;
-  bool inited;
+  int nChannelsInited;  // channels whose data buffers are wired; may trail nChannels when shared
+  struct ncclDevChannelPeer* devPeersSlab;  // nvlsDevPeers of all channels
   CUmemAccessDesc accessDesc;
   int dev;
   // Single MC object per NVLS domain: credit and data are slices of one group.
@@ -108,6 +113,7 @@ struct ncclNvlsSharedRes {
   int nChannels;
   int nHeads;
   int chunkSize;
+  int fifoLayout;
   int treeMaxChunkSize;
   struct ncclShmemCollBuff nvlsShmem;
   void* nvlsShmemHandle;
@@ -161,6 +167,7 @@ ncclResult_t ncclTransportCheckP2pType(struct ncclComm* comm, bool* isAllDirectP
 bool ncclP2pUsesMemcpy();
 
 ncclResult_t ncclNvlsInit(struct ncclComm* comm);
+ncclResult_t ncclNvlsChannels(struct ncclComm* comm, int* nChannels, int* chunkSize, int* treeMaxChunkSize);
 ncclResult_t ncclNvlsTuning(struct ncclComm* comm);
 ncclResult_t ncclNvlsSetup(struct ncclComm* comm, struct ncclComm* parent);
 ncclResult_t ncclNvlsBufferSetup(struct ncclComm* comm);
@@ -199,6 +206,7 @@ ncclResult_t ncclCollNetSetup(ncclComm_t comm, ncclComm_t parent, struct ncclTop
 ncclResult_t ncclCollNetChainBufferSetup(ncclComm_t comm);
 ncclResult_t ncclCollNetDirectBufferSetup(ncclComm_t comm);
 
+ncclResult_t ncclNetCheckGpuSuspend(struct ncclConnector* conn);
 ncclResult_t ncclNetDeregBuffer(struct ncclComm* comm, struct ncclProxyConnector* proxyConn, void* handle);
 ncclResult_t ncclNetLocalRegisterBuffer(ncclComm* comm, const void* userbuff, size_t buffSize,
                                         struct ncclConnector** peerConns, int nPeers, int* outRegBufFlag,
@@ -215,12 +223,10 @@ ncclResult_t ncclRegisterP2pNetBuffer(
   struct ncclComm* comm, void* userbuff, size_t size, struct ncclConnector* conn, int* regFlag, void** handle,
   struct ncclIntruQueue<struct ncclCommCallback, &ncclCommCallback::next>* cleanupQueue);
 ncclResult_t ncclRegisterCollBuffers(
-  struct ncclComm* comm, struct ncclTaskColl* info, void* outRegBufSend[NCCL_MAX_LOCAL_RANKS],
-  void* outRegBufRecv[NCCL_MAX_LOCAL_RANKS],
+  struct ncclComm* comm, struct ncclTaskColl* info, void** outRegBufSend, void** outRegBufRecv,
   struct ncclIntruQueue<struct ncclCommCallback, &ncclCommCallback::next>* cleanupQueue, bool* regNeedConnect);
 ncclResult_t ncclRegisterCollNvlsBuffers(
-  struct ncclComm* comm, struct ncclTaskColl* info, void* outRegBufSend[NCCL_MAX_LOCAL_RANKS],
-  void* outRegBufRecv[NCCL_MAX_LOCAL_RANKS],
+  struct ncclComm* comm, struct ncclTaskColl* info, void** outRegBufSend, void** outRegBufRecv,
   struct ncclIntruQueue<struct ncclCommCallback, &ncclCommCallback::next>* cleanupQueue, bool* regNeedConnect);
 ncclResult_t ncclNvlsRegResourcesQuery(struct ncclComm* comm, ncclFunc_t func, int* recChannels);
 

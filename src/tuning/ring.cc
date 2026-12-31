@@ -18,7 +18,8 @@ static float getNetOverhead(struct ncclComm* comm) {
   return 1.0;
 }
 
-ncclResult_t ncclTuningRingModelInit(struct ncclComm* comm, int id, int* /*enabled[NCCL_NUM_FUNCTIONS]*/) {
+ncclResult_t ncclTuningRingModelInit(struct ncclComm* comm, int id, int* /*enabled[NCCL_NUM_FUNCTIONS]*/,
+                                     struct ncclTuningModelState* /*internal*/) {
   ncclResult_t ret = ncclSuccess;
   int algo, proto;
   NCCLCHECK(ncclTuningExpandId(id, &algo, &proto, nullptr, nullptr));
@@ -89,7 +90,8 @@ ncclResult_t ncclTuningRingModelInit(struct ncclComm* comm, int id, int* /*enabl
   return ret;
 }
 
-ncclResult_t ncclTuningRingModelSim(struct ncclTuningInput_t* const inputs, struct ncclTuningResult_t* const tuning) {
+ncclResult_t ncclTuningRingModelSim(struct ncclTuningInput_t* const inputs, struct ncclTuningResult_t* const tuning,
+                                    struct ncclTuningModelState* /*internal*/) {
   ncclResult_t ret = ncclSuccess;
   if (inputs->comm->tuningContext.generalBandwidths[inputs->func][tuning->algo][tuning->proto] == -1.0f) {
     tuning->valid = 0;
@@ -110,7 +112,8 @@ ncclResult_t ncclTuningRingModelSim(struct ncclTuningInput_t* const inputs, stru
     (inputs->comm->nNodes > 1 && inputs->func == ncclFuncAllReduce) ||
     (inputs->comm->nNodes == 1 && isBlackwellNvLink &&
      (inputs->func == ncclFuncAllReduce || inputs->func == ncclFuncAllGather || inputs->func == ncclFuncReduceScatter));
-  size_t bytesPerRankPerChannel = inputs->nBytes / (inputs->comm->nChannels * inputs->comm->nRanks);
+  size_t nBytes = ncclTuningGeneralBytes(inputs);
+  size_t bytesPerRankPerChannel = nBytes / (inputs->comm->nChannels * inputs->comm->nRanks);
 
   if (tuning->algo == NCCL_ALGO_RING && tuning->proto == NCCL_PROTO_SIMPLE && ringSimplePlateau &&
       bytesPerRankPerChannel >= 64) {
@@ -149,6 +152,6 @@ ncclResult_t ncclTuningRingModelSim(struct ncclTuningInput_t* const inputs, stru
     float bwPerChannel = bw / inputs->comm->nChannels; // GB/s, i.e. 1000 bytes per us
     lat += (inputs->comm->nRanks - 2) * std::min(opBytesPerChannel, chunkBytes) / (1000 * bwPerChannel);
   }
-  tuning->timeUs = ncclTuningGetTime(inputs, tuning->algo, &lat, &bw);
+  tuning->timeUs = ncclTuningGetTime(inputs, tuning->algo, lat, bw);
   return ret;
 }

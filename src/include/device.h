@@ -58,6 +58,8 @@ extern const char* ncclProtoStr[NCCL_NUM_PROTOCOLS];
 #endif
 
 #include "nccl_device/net_device.h"
+#include "nccl_device/impl/ll__types.h"
+#include "nccl_device/impl/ll128__types.h"
 
 enum ncclDevRedOp_t {
   ncclDevSum,
@@ -74,55 +76,21 @@ struct ncclDevRedOpFull {
   uint64_t scalarArg;
 };
 
-union ncclLLFifoLine {
-  /* Flags have to be *after* data, because otherwise, an incomplete receive
-     from the network may receive the flag but not the data.
-     Note this is assuming that either we receive contiguous chunks of data
-     (sockets) or data is written with an atomicity of 8 bytes (IB/RDMA). */
-  struct {
-    uint32_t data1;
-    uint32_t flag1;
-    uint32_t data2;
-    uint32_t flag2;
-  };
-  uint64_t v[2];
-  int4 i4;
-};
-
 #define WARP_SIZE 32
 #define MAXCHANNELS 64
 #define NCCL_MAX_CGA_CLUSTER_SIZE 8
-#define NCCL_MAX_LOCAL_RANKS 144
 #define NCCL_MAX_NTHREADS 640
 #define NCCL_MIN_NTHREADS (4 * WARP_SIZE)
 #define NCCL_SIMPLE_MAX_NTHREADS 512
 #define NCCL_SIMPLE_EXTRA_GROUP_IF_NTHREADS_GE (3 * WARP_SIZE)
 #define NCCL_LL_MAX_NTHREADS 512
-#define NCCL_LL_LINES_PER_THREAD 8
-#ifdef TEST_LL_CLEANUP
-#define NCCL_LL_CLEAN_MASK 0x078 // Set to 0x100 to disable cleanup
-#define NCCL_LL_FLAG_MAX 0x100
-#define NCCL_LL_FLAG(a) ((uint32_t)((a) % NCCL_LL_FLAG_MAX))
-#else
-#define NCCL_LL_CLEAN_MASK 0x7ffffff8
-#define NCCL_LL_FLAG(a) ((uint32_t)(a))
-#endif
 // Make sure the clean mask will last for at least NCCL_NSTEPS
 static_assert(NCCL_LL_CLEAN_MASK % NCCL_STEPS == 0, "Invalid NCCL_LL_CLEAN_MASK value");
-
-#define NCCL_LL128_LINESIZE 128
-#define NCCL_LL128_LINEELEMS (NCCL_LL128_LINESIZE / sizeof(uint64_t))
-#define NCCL_LL128_DATAELEMS (NCCL_LL128_LINEELEMS - 1)
-
-#define NCCL_LL128_MAX_NTHREADS 640
-#define NCCL_LL128_ELEMS_PER_THREAD 120
-
-#define NCCL_LL128_SHMEM_ELEMS_PER_THREAD 8
-#define NCCL_LL128_SHMEM_SIZE (NCCL_LL128_SHMEM_ELEMS_PER_THREAD * NCCL_LL128_MAX_NTHREADS)
 
 #define NCCL_P2P_WRITE 0x01
 #define NCCL_P2P_READ 0x02
 #define NCCL_DIRECT_NIC 0x04
+#define NCCL_P2P_DIRECT 0x08 // Same-process direct pointer path
 #define NCCL_NVLS_MIN_POLL 0x80
 
 // Number of named barriers supported by CUDA
@@ -142,7 +110,7 @@ struct ncclConnInfo {
 
   int flags;          // Direct communication / other flags
   int shared;         // Buffers are shared
-  int stepSize;       // Step size for the SIMPLE buffer
+  uint32_t stepSize;  // Step size in bytes for the SIMPLE buffer
   void** ptrExchange; // Pointer exchange for direct communication
   uint64_t* redOpArgExchange; // PreOp scaler exchange for direct pull case
 
@@ -193,10 +161,18 @@ struct ncclRing {
 #define NCCL_MAX_TREE_ARITY_TOP 2
 // Nodes inside the binary tree can have to two nodes down (+1 intra-node).
 #define NCCL_MAX_TREE_ARITY 3
+// Connection index zero is used by the symmetric ring. Tree edges use stable reciprocal indices so compact peer
+// ordering may differ at the two endpoints without aliasing persistent Flow state.
+constexpr int ncclFlowTreeIndexChild0 = 1;
+constexpr int ncclFlowTreeIndexChild1 = 2;
+constexpr int ncclFlowTreeIndexIntra = 3;
+constexpr int ncclFlowTreeIndexCount = 4;
 struct ncclTree {
   int depth;
   int up;
   int down[NCCL_MAX_TREE_ARITY];
+  int upIndex;
+  int downIndices[NCCL_MAX_TREE_ARITY];
 };
 
 #define NCCL_MAX_DIRECT_ARITY 7
@@ -313,6 +289,7 @@ struct alignas(16) ncclDevWorkColl {
     } collnet;
   };
   uint64_t redOpArg;
+  uint32_t nvlsTmaScatterTileBytes;
 };
 
 struct alignas(16) ncclDevWorkBcast {
@@ -465,11 +442,10 @@ struct ncclDevProfilerPhases {
   } data[MAX_PROFILER_EVENTS_PER_CHANNEL];
 };
 
-// Shared layout for device progress counters and their pinned host mirror.
+// Shared layout for device progress counters and their host mirror.
 // Each channel owns one active-slot bitmask to avoid inter-channel atomics.
 struct ncclProgressCountersBlock {
   uint64_t completedWorkCount[NCCL_NUM_PROGRESS_COUNTERS];
-  uint64_t completedTimeNs[NCCL_NUM_PROGRESS_COUNTERS];
   uint64_t collOpActive[MAXCHANNELS];
 };
 
@@ -515,6 +491,7 @@ struct alignas(16) ncclDevKernelArgs {
   struct ncclKernelComm* comm;
   uint64_t channelMask;
   enum ncclDevWorkStorageType workStorageType;
+  bool hasProfilerWork;
   uint32_t workMask;
   void* workBuf;
   // A channel's first batch is at `blockIdx.x`. Use `nextJump` to follow rest of list.
@@ -589,14 +566,23 @@ __host__ __device__ constexpr int ncclNvlsUnroll(int bytePerPack, int cudaArch =
   return ncclCalcUnroll(bytePerPack, ncclNvlsUnrollInsns(cudaArch), ncclNvlsUnrollBytes(cudaArch));
 }
 
+// Must match RUBIN_AND_LATER (cudawrap.h), in cudaArch units.
+#define NCCL_NVLS_TMA_SCATTER_ARCH(arch) ((arch) >= 1070 && (arch) != 1100 && (arch) != 1200 && (arch) != 1210)
+
+constexpr int ncclNvlsTmaScatterMinTileBytes = 8 << 10;
+constexpr int ncclNvlsTmaScatterMaxTileBytes = 64 << 10;
+constexpr int ncclNvlsTmaScatterHeaderBytes = 128;
+constexpr size_t ncclNvlsTmaScatterMinBytes = size_t(1) << 30;
+constexpr int ncclNvlsTmaScatterWarpScratchBytes =
+  DIVUP(ncclNvlsTmaScatterHeaderBytes + ncclNvlsTmaScatterMaxTileBytes, NCCL_MAX_NTHREADS / WARP_SIZE);
+
 // The amount of dynamic shmem per warp
 __host__ __device__ constexpr int ncclShmemScratchWarpSize(int cudaArch = NCCL_CUDA_ARCH) {
   return (max_constexpr<int>(
             /*LL    */ 0,
             /*LL128 */ (NCCL_LL128_SHMEM_ELEMS_PER_THREAD * WARP_SIZE) * sizeof(uint64_t),
             /*SIMPLE*/ (ncclCollUnroll(cudaArch) * WARP_SIZE + 1) * 16,
-            // NVLS needs an extra 16B to read unaligned data.
-            /*NVLS  */ WARP_SIZE * (cudaArch >= 900 ? ncclNvlsUnrollBytes(cudaArch) : 0) + 16) +
+            /*NVLS  */ NCCL_NVLS_TMA_SCATTER_ARCH(cudaArch) ? ncclNvlsTmaScatterWarpScratchBytes : 0) +
           15) &
          -16; // pad to 16 bytes
 }
@@ -608,6 +594,20 @@ __host__ __device__ constexpr int ncclTmaShmemScratchWarpSize(void) {
 // The amount of dynamic shmem per block
 __host__ __device__ constexpr int ncclShmemDynamicSize(int cudaArch = NCCL_CUDA_ARCH) {
   return cudaArch < 700 ? 0 : ncclShmemScratchWarpSize(cudaArch) * (NCCL_MAX_NTHREADS / WARP_SIZE);
+}
+
+__host__ __device__ constexpr bool ncclNvlsTmaScatterValidTile(int64_t bytes) {
+  return ncclNvlsTmaScatterMinTileBytes <= bytes && bytes <= ncclNvlsTmaScatterMaxTileBytes && bytes % 16 == 0;
+}
+
+static_assert(ncclNvlsTmaScatterHeaderBytes + ncclNvlsTmaScatterMaxTileBytes <= ncclShmemDynamicSize(1070),
+              "NVLS TMA scatter tile must fit in the per-warp scratch");
+
+inline bool ncclNvlsTmaScatterEligible(int cudaArch, int func, int algorithm, int protocol, bool oneNode,
+                                       bool registered, int nHeads, size_t nBytes) {
+  return NCCL_NVLS_TMA_SCATTER_ARCH(cudaArch) && func == ncclFuncAllReduce && algorithm == NCCL_ALGO_NVLS &&
+         protocol == NCCL_PROTO_SIMPLE && oneNode && !registered && 0 < nHeads && nHeads <= WARP_SIZE &&
+         nBytes >= ncclNvlsTmaScatterMinBytes;
 }
 
 // Host-side table of kernel function pointers.

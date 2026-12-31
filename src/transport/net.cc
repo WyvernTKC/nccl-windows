@@ -85,6 +85,29 @@ struct connectMap {
   } offsets;
 };
 
+// Host staging leaves no GPU allocation or GDRCopy mapping owned by NET.
+// Check the map: NCCL_DIRECT_NIC can be cleared by the remote peer's GDR mode.
+ncclResult_t ncclNetCheckGpuSuspend(struct ncclConnector* conn) {
+  struct connectMap* map = (struct connectMap*)conn->transportResources;
+  if (!map) {
+    WARN("GPU suspend unsupported: NET connection has no resource map");
+    return ncclInvalidUsage;
+  }
+  if (map->mems[NCCL_NET_MAP_DEVMEM].size) {
+    WARN("GPU suspend unsupported: NET connection has GPU protocol buffers");
+    return ncclInvalidUsage;
+  }
+  if (map->mems[NCCL_NET_MAP_SHARED_DEVMEM].size) {
+    WARN("GPU suspend unsupported: NET connection has shared GPU buffers");
+    return ncclInvalidUsage;
+  }
+  if (map->mems[NCCL_NET_MAP_GDCMEM].size) {
+    WARN("GPU suspend unsupported: NET connection has a GDRCopy mapping");
+    return ncclInvalidUsage;
+  }
+  return ncclSuccess;
+}
+
 struct sendNetResources {
   struct connectMap map;
   void* netSendComm;
@@ -255,12 +278,12 @@ void setXferNetAttrs(struct ncclProxyState* proxyState, struct ncclProxyArgs* ar
 
   if (send) {
     netAttr.sendCommAttr.maxConcurrentPeers = args->nPeers;
-    netAttr.sendCommAttr.minConcurrentPeers = args->nPeers;
+    netAttr.sendCommAttr.minConcurrentPeers = args->minPeers;
     netAttr.sendCommAttr.maxFlowsPerPeer = args->nChannels;
     netAttr.sendCommAttr.minFlowsPerPeer = args->nChannels;
   } else {
     netAttr.recvCommAttr.maxConcurrentPeers = args->nPeers;
-    netAttr.recvCommAttr.minConcurrentPeers = args->nPeers;
+    netAttr.recvCommAttr.minConcurrentPeers = args->minPeers;
     netAttr.recvCommAttr.maxFlowsPerPeer = args->nChannels;
     netAttr.recvCommAttr.minFlowsPerPeer = args->nChannels;
   }
@@ -406,8 +429,9 @@ static ncclResult_t netMapShm(struct ncclComm* comm, struct ncclProxyConnector* 
 }
 
 static ncclResult_t netCreateShm(struct ncclProxyState* proxyState, struct connectMapMem* mem) {
-  NCCLCHECK(ncclShmAllocateShareableBuffer(mem->size, false, &mem->createDesc, (void**)&mem->cpuPtr,
-                                           (void**)&mem->gpuPtr));
+  // The proxy only needs CPU access to this buffer (the sender registers its own mapping).
+  NCCLCHECK(ncclShmAllocateShareableBuffer(mem->size, !proxyState->cuMemHostEnabled, &mem->createDesc,
+                                           (void**)&mem->cpuPtr, nullptr));
   return ncclSuccess;
 }
 
@@ -500,20 +524,20 @@ static ncclResult_t sendConnect(struct ncclComm* comm, struct ncclConnect* conne
     if (!map->sameProcess) NCCLCHECK(netMapShm(comm, &send->proxyConn, map->mems + NCCL_NET_MAP_HOSTMEM));
     if (map->mems[NCCL_NET_MAP_DEVMEM].size) {
       map->mems[NCCL_NET_MAP_DEVMEM].gpuPtr = NULL;
-      // NET transport import: No ownerVA available, mark as Persist (do not release)
-      NCCLCHECK(ncclP2pImportShareableBuffer(comm, send->proxyConn.rank, map->mems[NCCL_NET_MAP_DEVMEM].size,
-                                             &map->mems[NCCL_NET_MAP_DEVMEM].ipcDesc,
-                                             (void**)&map->mems[NCCL_NET_MAP_DEVMEM].gpuPtr, nullptr, ncclMemPersist));
+      // No owner VA: retain this import during MEM; GPU preflight rejects its NET path.
+      NCCLCHECK(ncclP2pImportShareableBuffer(
+        comm, send->proxyConn.rank, map->mems[NCCL_NET_MAP_DEVMEM].size, &map->mems[NCCL_NET_MAP_DEVMEM].ipcDesc,
+        (void**)&map->mems[NCCL_NET_MAP_DEVMEM].gpuPtr, nullptr, ncclMemPersistHint));
       map->mems[NCCL_NET_MAP_DEVMEM].cpuPtr = NULL;
     }
     if (map->mems[NCCL_NET_MAP_SHARED_DEVMEM].size) {
       void** sharedDevMemPtr = comm->proxyState->sharedDevMems + send->proxyConn.tpLocalRank;
       if (*sharedDevMemPtr == NULL) {
         map->mems[NCCL_NET_MAP_SHARED_DEVMEM].gpuPtr = NULL;
-        // NET transport shared import: No ownerVA, mark as Persist (do not release)
+        // No owner VA: retain this import during MEM; GPU preflight rejects its NET path.
         NCCLCHECK(ncclP2pImportShareableBuffer(comm, send->proxyConn.rank, map->mems[NCCL_NET_MAP_SHARED_DEVMEM].size,
                                                &map->mems[NCCL_NET_MAP_SHARED_DEVMEM].ipcDesc, sharedDevMemPtr, nullptr,
-                                               ncclMemPersist));
+                                               ncclMemPersistHint));
       }
       map->mems[NCCL_NET_MAP_SHARED_DEVMEM].gpuPtr = (char*)(*sharedDevMemPtr);
       map->mems[NCCL_NET_MAP_SHARED_DEVMEM].cpuPtr = NULL;
@@ -689,9 +713,12 @@ static ncclResult_t sharedNetBuffersInit(struct ncclProxyState* proxyState, int 
 
   if (cuda && state->cudaBuff == NULL) {
     if (sameProcess == 0 || ncclCuMemEnable()) {
-      NCCLCHECK(ncclP2pAllocateShareableBuffer(state->size, 0, &state->ipcDesc, (void**)&state->cudaBuff));
+      NCCLCHECK(ncclP2pAllocateShareableBuffer(state->size, 0, &state->ipcDesc, (void**)&state->cudaBuff, -1,
+                                               proxyState->memManager, ncclMemOffload,
+                                               ncclMemPersistHint | ncclMemNicRegistered));
     } else {
-      NCCLCHECK(ncclCudaCalloc(&state->cudaBuff, state->size, proxyState->memManager));
+      NCCLCHECK(ncclCudaCalloc(&state->cudaBuff, state->size, proxyState->memManager, ncclMemOffload,
+                               ncclMemPersistHint | ncclMemNicRegistered));
     }
   }
   if (!cuda && state->hostBuff == NULL) {
@@ -860,6 +887,7 @@ static ncclResult_t sendProxyConnect(struct ncclProxyConnection* connection, str
   struct sendNetResources* resources = (struct sendNetResources*)(connection->transportResources);
   if (reqSize != sizeof(netSendConnectArgs)) return ncclInternalError;
   ncclResult_t ret = ncclSuccess;
+  void** pendingSendComm = NULL; // Set if this rank connects the shared comm
   netSendConnectArgs* req = (netSendConnectArgs*)reqBuff;
 
   setNetAttrs(proxyState, &req->netAttr);
@@ -890,8 +918,14 @@ static ncclResult_t sendProxyConnect(struct ncclProxyConnection* connection, str
       }
       if (comms->sendComm[resources->channelId] == NULL &&
           comms->activeConnect[resources->channelId] == (resources->tpLocalRank + 1)) {
-        ret = proxyState->ncclNet->connect(proxyState->netContext, resources->netDev, req->handle,
-                                           comms->sendComm + resources->channelId, &resources->netDeviceHandle);
+        // The comm is only published in sendComm, where other local ranks find it, once connected.
+        pendingSendComm = comms->pendingSendComm + resources->channelId;
+        ret = proxyState->ncclNet->connect(proxyState->netContext, resources->netDev, req->handle, pendingSendComm,
+                                           &resources->netDeviceHandle);
+        if (ret == ncclSuccess && comms->pendingSendComm[resources->channelId]) {
+          comms->sendComm[resources->channelId] = comms->pendingSendComm[resources->channelId];
+          comms->pendingSendComm[resources->channelId] = NULL;
+        }
       }
       resources->netSendComm = comms->sendComm[resources->channelId];
       if (comms->sendComm[resources->channelId]) comms->sendRefCount[resources->channelId]++;
@@ -906,11 +940,19 @@ static ncclResult_t sendProxyConnect(struct ncclProxyConnection* connection, str
     connection->proxyAppendPtr = &connection->proxyAppend;
   }
 
-  if (ret != ncclSuccess) {
-    if (resources->netSendComm) proxyState->ncclNet->closeSend(resources->netSendComm);
+  if (ret != ncclSuccess && ret != ncclInProgress) {
+    if (resources->netSendComm) {
+      proxyState->ncclNet->closeSend(resources->netSendComm);
+      resources->netSendComm = NULL;
+    }
+    if (pendingSendComm && *pendingSendComm) {
+      proxyState->ncclNet->closeSend(*pendingSendComm);
+      *pendingSendComm = NULL;
+    }
     NCCLCHECK(ret);
   }
-  if (resources->netSendComm == NULL) {
+  // While the connect is in progress, netSendComm is the pending comm.
+  if (ret == ncclInProgress || resources->netSendComm == NULL) {
     *done = 0;
     return ncclInProgress;
   }
@@ -962,12 +1004,13 @@ static ncclResult_t sendProxyConnect(struct ncclProxyConnection* connection, str
     if (resources->shared == 0) {
       if (!map->sameProcess || ncclCuMemEnable()) {
         ALIGN_SIZE(map->mems[NCCL_NET_MAP_DEVMEM].size, CUDA_IPC_MIN);
-        NCCLCHECK(ncclP2pAllocateShareableBuffer(map->mems[NCCL_NET_MAP_DEVMEM].size, 0,
-                                                 &map->mems[NCCL_NET_MAP_DEVMEM].ipcDesc,
-                                                 (void**)&map->mems[NCCL_NET_MAP_DEVMEM].gpuPtr));
+        NCCLCHECK(ncclP2pAllocateShareableBuffer(
+          map->mems[NCCL_NET_MAP_DEVMEM].size, 0, &map->mems[NCCL_NET_MAP_DEVMEM].ipcDesc,
+          (void**)&map->mems[NCCL_NET_MAP_DEVMEM].gpuPtr, -1, proxyState->memManager, ncclMemOffload,
+          ncclMemPersistHint | ncclMemNicRegistered));
       } else {
         NCCLCHECK(ncclCudaCalloc(&map->mems[NCCL_NET_MAP_DEVMEM].gpuPtr, map->mems[NCCL_NET_MAP_DEVMEM].size,
-                                 proxyState->memManager));
+                                 proxyState->memManager, ncclMemOffload, ncclMemPersistHint | ncclMemNicRegistered));
       }
       map->mems[NCCL_NET_MAP_DEVMEM].cpuPtr = map->mems[NCCL_NET_MAP_DEVMEM].gpuPtr;
     }
@@ -1014,10 +1057,11 @@ static ncclResult_t sendProxyConnect(struct ncclProxyConnection* connection, str
         CUCHECK(cuMemGetHandleForAddressRange((void*)&dmabuf_fd, (CUdeviceptr)resources->buffers[p], dmaBufSize,
                                               CU_MEM_RANGE_HANDLE_TYPE_DMA_BUF_FD,
                                               getHandleForAddressRangeFlags(resources->useGdr)));
-        NCCLCHECK(proxyState->ncclNet->regMrDmaBuf(resources->netSendComm, resources->buffers[p],
-                                                   resources->buffSizes[p], type, 0ULL, dmabuf_fd,
-                                                   &resources->mhandles[p]));
+        ncclResult_t dmaBufRegRes =
+          proxyState->ncclNet->regMrDmaBuf(resources->netSendComm, resources->buffers[p], resources->buffSizes[p], type,
+                                           0ULL, dmabuf_fd, &resources->mhandles[p]);
         (void)close(dmabuf_fd);
+        NCCLCHECK(dmaBufRegRes);
       } else // FALL-THROUGH to nv_peermem GDR path
 #endif
       {
@@ -1142,12 +1186,13 @@ static ncclResult_t recvProxyConnect(struct ncclProxyConnection* connection, str
   if (map->mems[NCCL_NET_MAP_DEVMEM].size) {
     if (resources->shared == 0) {
       if (ncclCuMemEnable()) {
-        NCCLCHECK(ncclP2pAllocateShareableBuffer(map->mems[NCCL_NET_MAP_DEVMEM].size, 0,
-                                                 &map->mems[NCCL_NET_MAP_DEVMEM].ipcDesc,
-                                                 (void**)&map->mems[NCCL_NET_MAP_DEVMEM].gpuPtr));
+        NCCLCHECK(ncclP2pAllocateShareableBuffer(
+          map->mems[NCCL_NET_MAP_DEVMEM].size, 0, &map->mems[NCCL_NET_MAP_DEVMEM].ipcDesc,
+          (void**)&map->mems[NCCL_NET_MAP_DEVMEM].gpuPtr, -1, proxyState->memManager, ncclMemOffload,
+          ncclMemPersistHint | ncclMemNicRegistered));
       } else {
         NCCLCHECK(ncclCudaCalloc(&map->mems[NCCL_NET_MAP_DEVMEM].gpuPtr, map->mems[NCCL_NET_MAP_DEVMEM].size,
-                                 proxyState->memManager));
+                                 proxyState->memManager, ncclMemOffload, ncclMemPersistHint | ncclMemNicRegistered));
       }
       map->mems[NCCL_NET_MAP_DEVMEM].cpuPtr = map->mems[NCCL_NET_MAP_DEVMEM].gpuPtr;
     }
@@ -1187,10 +1232,11 @@ static ncclResult_t recvProxyConnect(struct ncclProxyConnection* connection, str
         CUCHECK(cuMemGetHandleForAddressRange((void*)&dmabuf_fd, (CUdeviceptr)resources->buffers[p], dmaBufSize,
                                               CU_MEM_RANGE_HANDLE_TYPE_DMA_BUF_FD,
                                               getHandleForAddressRangeFlags(resources->useGdr)));
-        NCCLCHECK(proxyState->ncclNet->regMrDmaBuf(resources->netRecvComm, resources->buffers[p],
-                                                   resources->buffSizes[p], type, 0ULL, dmabuf_fd,
-                                                   &resources->mhandles[p]));
+        ncclResult_t dmaBufRegRes =
+          proxyState->ncclNet->regMrDmaBuf(resources->netRecvComm, resources->buffers[p], resources->buffSizes[p], type,
+                                           0ULL, dmabuf_fd, &resources->mhandles[p]);
         (void)close(dmabuf_fd);
+        NCCLCHECK(dmaBufRegRes);
       } else // FALL-THROUGH to nv_peermem GDR path
 #endif
       {
@@ -1246,7 +1292,7 @@ static ncclResult_t sendProxyFree(struct ncclProxyConnection* connection, struct
         NCCLCHECK(ncclP2pFreeShareableBuffer(&mems[NCCL_NET_MAP_DEVMEM].ipcDesc));
       }
     }
-    if (mems[NCCL_NET_MAP_GDCMEM].cpuPtr) NCCLCHECK(ncclGdrCudaFree(resources->gdrDesc, proxyState->memManager));
+    NCCLCHECK(ncclGdrCudaFree(resources->gdrDesc, proxyState->memManager));
     if (resources->shared) {
       NCCLCHECK(sharedNetBuffersDestroy(proxyState, resources->tpLocalRank, 0, connection));
       if (resources->maxRecvs > 1 && ncclParamNetSharedComms()) {
@@ -1297,7 +1343,7 @@ static ncclResult_t recvProxyFree(struct ncclProxyConnection* connection, struct
         NCCLCHECK(ncclP2pFreeShareableBuffer(&mems[NCCL_NET_MAP_DEVMEM].ipcDesc));
       }
     }
-    if (mems[NCCL_NET_MAP_GDCMEM].cpuPtr) NCCLCHECK(ncclGdrCudaFree(resources->gdrDesc, proxyState->memManager));
+    NCCLCHECK(ncclGdrCudaFree(resources->gdrDesc, proxyState->memManager));
     if (resources->shared) {
       NCCLCHECK(sharedNetBuffersDestroy(proxyState, resources->tpLocalRank, 1, connection));
       if (resources->maxRecvs > 1 && ncclParamNetSharedComms()) {
@@ -1341,6 +1387,9 @@ static ncclResult_t sendProxyProgress(struct ncclProxyState* proxyState, struct 
   if (args->state == ncclProxyOpProgress) {
     int p = args->protocol;
     int maxDepth = std::min(NCCL_STEPS, NCCL_SHARED_STEPS / args->nsubs);
+    // P2P sends fan out over many peers: advance each sub one stage per pass to spread progress across them.
+    // Collective connections have few peers and deep pipelines, so they complete all stages in one pass.
+    bool p2p = args->pattern == ncclPatternSend;
     for (int s = 0; s < args->nsubs; s++) {
       struct ncclProxySubArgs* sub = args->subs + s;
       int postedStepId = sub->posted;
@@ -1372,7 +1421,7 @@ static ncclResult_t sendProxyProgress(struct ncclProxyState* proxyState, struct 
         }
         ncclProfilerRecordProxyStepEventState(s, args, postedStepId, ncclProfilerProxyStepSendGPUWait);
         args->idle = 0;
-        continue;
+        if (p2p) continue;
       }
       // Check whether we received data from the GPU and send it to the network
       if (sub->transmitted < sub->posted && sub->transmitted < sub->done + NCCL_STEPS) {
@@ -1446,13 +1495,13 @@ static ncclResult_t sendProxyProgress(struct ncclProxyState* proxyState, struct 
               sub->transmitted += args->sliceSteps;
               ncclProfilerRecordProxyStepEventState(s, args, transmittedStepId, ncclProfilerProxyStepSendWait);
               args->idle = 0;
-              continue;
+              if (p2p) continue;
             }
           }
         }
       }
       // Check whether the network has completed some send operations.
-      if (sub->done < sub->transmitted) {
+      if (sub->done < transmittedStepId) {
         int done;
         int size;
         int buffSlot = (sub->base + sub->done) % NCCL_STEPS;
@@ -1542,6 +1591,8 @@ static ncclResult_t recvProxyProgress(struct ncclProxyState* proxyState, struct 
     int maxDepth = std::min(NCCL_STEPS, NCCL_SHARED_STEPS / args->nsubs);
     for (int s = 0; s < args->nsubs; s += args->subs[s].groupSize) {
       struct ncclProxySubArgs* subGroup = args->subs + s;
+      uint64_t postedBefore = subGroup->posted;
+      uint64_t receivedBefore = subGroup->received;
       int subCount = 0;
       void* ptrs[NCCL_PROXY_MAX_SUBS];
       size_t sizes[NCCL_PROXY_MAX_SUBS];
@@ -1566,8 +1617,11 @@ static ncclResult_t recvProxyProgress(struct ncclProxyState* proxyState, struct 
             if (resources->shared) {
               if (sub->reg) {
                 // Wait until CUDA kernel has started before we access the user buffer directly.
-                if (!sub->regBufferReady && connFifo[sub->base % NCCL_STEPS].size == -1) continue;
-                sub->regBufferReady = 1;
+                if (!sub->regBufferReady) {
+                  if (connFifo[sub->base % NCCL_STEPS].size == -1) continue;
+                  sub->regBufferReady = 1;
+                  connFifo[sub->base % NCCL_STEPS].size = -1;
+                }
                 ptrs[subCount] = sub->recvbuff + sub->posted * NCCL_MAX_NET_SIZE;
                 sizes[subCount] =
                   std::min((ssize_t)NCCL_MAX_NET_SIZE, (ssize_t)(sub->nbytes - sub->posted * NCCL_MAX_NET_SIZE));
@@ -1581,8 +1635,11 @@ static ncclResult_t recvProxyProgress(struct ncclProxyState* proxyState, struct 
               }
             } else {
               if (sub->reg) {
-                if (!sub->regBufferReady && connFifo[sub->base % NCCL_STEPS].size == -1) continue;
-                sub->regBufferReady = 1;
+                if (!sub->regBufferReady) {
+                  if (connFifo[sub->base % NCCL_STEPS].size == -1) continue;
+                  sub->regBufferReady = 1;
+                  connFifo[sub->base % NCCL_STEPS].size = -1;
+                }
                 sub->ringAlgo->getNextRecvAddr(sub->posted, (uint8_t**)&ptrs[subCount], &sizes[subCount],
                                                &sub->recvMhandle);
               } else {
@@ -1628,12 +1685,8 @@ static ncclResult_t recvProxyProgress(struct ncclProxyState* proxyState, struct 
           args->idle = 0;
         }
       }
-    }
-    if (args->idle == 0) return ncclSuccess;
 
-    for (int s = 0; s < args->nsubs; s += args->subs[s].groupSize) {
-      struct ncclProxySubArgs* subGroup = args->subs + s;
-      if (subGroup->posted > subGroup->received) {
+      if (postedBefore > subGroup->received) {
         uint64_t step = subGroup->received;
         int done;
         void* ptrs[NCCL_PROXY_MAX_SUBS];
@@ -1648,10 +1701,6 @@ static ncclResult_t recvProxyProgress(struct ncclProxyState* proxyState, struct 
           for (int i = 0; i < subGroup->groupSize; i++) {
             struct ncclProxySubArgs* sub = subGroup + i;
             int receivedStepId = sub->received;
-            int buffSlot = (sub->base + sub->received) % NCCL_STEPS;
-            struct recvNetResources* resources = (struct recvNetResources*)(sub->connection->transportResources);
-            volatile struct ncclConnFifo* connFifo = (volatile struct ncclConnFifo*)resources->recvMem->connFifo;
-            connFifo[buffSlot].size = -1;
             sub->transSize = sizes[i];
             sub->received += args->sliceSteps;
             ncclProfilerRecordProxyStepEventState(s + i, args, receivedStepId, ncclProfilerProxyStepRecvFlushWait);
@@ -1711,39 +1760,33 @@ static ncclResult_t recvProxyProgress(struct ncclProxyState* proxyState, struct 
           args->idle = 0;
         }
       }
-    }
-    if (args->idle == 0) return ncclSuccess;
 
-    for (int s = 0; s < args->nsubs; s += args->subs[s].groupSize) {
-      struct ncclProxySubArgs* subGroup = args->subs + s;
       if (subGroup->received > subGroup->transmitted) {
         uint64_t step = subGroup->transmitted;
         int done = 1;
         void* request = subGroup->requests[step % NCCL_STEPS];
-        if (request) NCCLCHECK(proxyState->ncclNet->test(request, &done, NULL));
-        if (done) {
-          for (int i = 0; i < subGroup->groupSize; i++) {
-            struct ncclProxySubArgs* sub = subGroup + i;
-            int transmittedStepId = sub->transmitted;
+        if (request == NULL || receivedBefore > subGroup->transmitted) {
+          if (request) NCCLCHECK(proxyState->ncclNet->test(request, &done, NULL));
+          if (done) {
+            for (int i = 0; i < subGroup->groupSize; i++) {
+              struct ncclProxySubArgs* sub = subGroup + i;
+              int transmittedStepId = sub->transmitted;
 
-            sub->transmitted += args->sliceSteps;
-            ncclProfilerRecordProxyStepEventState(s + i, args, transmittedStepId, ncclProfilerProxyStepRecvGPUWait);
-            if (step < sub->nsteps) {
-              std::atomic_thread_fence(std::memory_order_seq_cst);
-              struct recvNetResources* resources = (struct recvNetResources*)(sub->connection->transportResources);
-              volatile uint64_t* recvTail = resources->gdcSync ? resources->gdcSync : &resources->recvMem->tail;
-              *recvTail = sub->base + sub->transmitted;
-              if (resources->gdcSync) wc_store_fence(); // Flush out WC write
+              sub->transmitted += args->sliceSteps;
+              ncclProfilerRecordProxyStepEventState(s + i, args, transmittedStepId, ncclProfilerProxyStepRecvGPUWait);
+              if (step < sub->nsteps) {
+                std::atomic_thread_fence(std::memory_order_seq_cst);
+                struct recvNetResources* resources = (struct recvNetResources*)(sub->connection->transportResources);
+                volatile uint64_t* recvTail = resources->gdcSync ? resources->gdcSync : &resources->recvMem->tail;
+                *recvTail = sub->base + sub->transmitted;
+                if (resources->gdcSync) wc_store_fence(); // Flush out WC write
+              }
             }
+            args->idle = 0;
           }
-          args->idle = 0;
         }
       }
-    }
-    if (args->idle == 0) return ncclSuccess;
 
-    for (int s = 0; s < args->nsubs; s += args->subs[s].groupSize) {
-      struct ncclProxySubArgs* subGroup = args->subs + s;
       for (int i = 0; i < subGroup->groupSize; i++) {
         struct ncclProxySubArgs* sub = subGroup + i;
         if (sub->done == sub->nsteps) continue;
@@ -1795,7 +1838,7 @@ ncclResult_t ncclNetDeregBuffer(struct ncclComm* comm, struct ncclProxyConnector
 
 static ncclResult_t netRegisterBuffer(ncclComm* comm, const void* userbuff, size_t buffSize,
                                       struct ncclConnector** peerConns, int nPeers, struct ncclReg* regRecord,
-                                      int* outRegBufFlag, void** outHandle, int numSegments) {
+                                      int* outRegBufFlag, void** outHandle) {
   ncclResult_t ret = ncclSuccess;
   int gdrFlag = 1;
 
@@ -1821,7 +1864,7 @@ static ncclResult_t netRegisterBuffer(ncclComm* comm, const void* userbuff, size
         INFO(NCCL_REG, "rank %d - NET reuse buffer %p size %ld (baseAddr %p size %ld) handle %p", comm->rank, userbuff,
              buffSize, (void*)regRecord->begAddr, regRecord->endAddr - regRecord->begAddr, netHandle->handle);
       } else {
-        struct netRegInfo info = {regRecord->begAddr, regRecord->endAddr - regRecord->begAddr, numSegments};
+        struct netRegInfo info = {regRecord->begAddr, regRecord->endAddr - regRecord->begAddr, regRecord->numSegments};
         void* handle = NULL;
 
         if (peerConn->conn.flags & NCCL_DIRECT_NIC) {
@@ -1866,20 +1909,15 @@ ncclResult_t ncclNetLocalRegisterBuffer(ncclComm* comm, const void* userbuff, si
   ncclResult_t ret = ncclSuccess;
   struct ncclReg* regRecord = NULL;
   bool isValid = false;
-  void* base = NULL;
-  size_t baseSize = 0;
 
   *outRegBufFlag = 0;
   if (comm && userbuff && buffSize > 0 && nPeers > 0) {
     NCCLCHECKGOTO(ncclRegFind(comm, userbuff, buffSize, &regRecord), ret, fail);
     NCCLCHECKGOTO(ncclRegLocalIsValid(regRecord, &isValid), ret, fail);
     if (isValid) {
-      int numSegments = 0;
-      NCCLCHECK(ncclCuMemGetAddressRange((CUdeviceptr)userbuff, buffSize, (CUdeviceptr*)&base, &baseSize,
-                                         &numSegments));
-      if (numSegments > 1 && !ncclParamMultiSegmentRegister()) goto exit;
-      NCCLCHECKGOTO(netRegisterBuffer(comm, userbuff, buffSize, peerConns, nPeers, regRecord, outRegBufFlag, outHandle,
-                                      numSegments),
+      // Segment count is tracked on the record, which is what gets registered, not on (userbuff, buffSize).
+      if (regRecord->numSegments > 1 && !ncclParamMultiSegmentRegister()) goto exit;
+      NCCLCHECKGOTO(netRegisterBuffer(comm, userbuff, buffSize, peerConns, nPeers, regRecord, outRegBufFlag, outHandle),
                     ret, fail);
     }
   }
@@ -1916,12 +1954,12 @@ ncclResult_t ncclNetGraphRegisterBuffer(
 
   *outRegBufFlag = 0;
   if (comm && userbuff && buffSize > 0 && nPeers > 0) {
-    int numSegments = 0;
-    NCCLCHECK(ncclCuMemGetAddressRange((CUdeviceptr)userbuff, buffSize, (CUdeviceptr*)&base, &baseSize, &numSegments));
-    if (numSegments > 1 && !ncclParamMultiSegmentRegister()) goto exit;
-    NCCLCHECKGOTO(ncclCommGraphRegister(comm, base, baseSize, (void**)&regRecord), ret, fail);
-    NCCLCHECKGOTO(netRegisterBuffer(comm, userbuff, buffSize, peerConns, nPeers, regRecord, outRegBufFlag, outHandle,
-                                    numSegments),
+    NCCLCHECK(ncclCuMemGetAddressRange((CUdeviceptr)userbuff, buffSize, (CUdeviceptr*)&base, &baseSize, NULL));
+    NCCLCHECKGOTO(ncclCommGraphRegister(comm, base, baseSize, (void**)&regRecord,
+                                        /*allowMultiSegment=*/ncclParamMultiSegmentRegister()),
+                  ret, fail);
+    if (regRecord == NULL) goto exit;
+    NCCLCHECKGOTO(netRegisterBuffer(comm, userbuff, buffSize, peerConns, nPeers, regRecord, outRegBufFlag, outHandle),
                   ret, fail);
     if (*outRegBufFlag) {
       NCCLCHECKGOTO(ncclCalloc(&record, 1), ret, fail);
@@ -1962,8 +2000,8 @@ static ncclResult_t sendProxyRegBuffer(struct ncclProxyConnection* connection, s
 
 #if CUDART_VERSION >= 11070
   /* DMA-BUF support */
+  int dmabuf_fd = -1;
   if (resources->useDmaBuf) {
-    int dmabuf_fd;
     size_t dmaBufSize = info->size;
     ALIGN_SIZE(dmaBufSize, ncclOsGetPageSize());
     CUCHECKGOTO(cuMemGetHandleForAddressRange((void*)&dmabuf_fd, (CUdeviceptr)info->buffer, dmaBufSize,
@@ -1973,10 +2011,12 @@ static ncclResult_t sendProxyRegBuffer(struct ncclProxyConnection* connection, s
     NCCLCHECKGOTO(proxyState->ncclNet->regMrDmaBuf(resources->netSendComm, (void*)info->buffer, info->size,
                                                    NCCL_PTR_CUDA, 0ULL, dmabuf_fd, &handle),
                   ret, peermem);
-    (void)close(dmabuf_fd);
     needReg = false;
   }
 peermem:
+  // Close the DMA-BUF fd on every exit path: the success path above and the
+  // regMrDmaBuf-failure fallthrough that may still register via regMr below.
+  if (dmabuf_fd != -1) (void)close(dmabuf_fd);
 #endif
   if (needReg) {
     // Non-dmabuf regMr does not support multiple physical segments
@@ -2029,8 +2069,8 @@ static ncclResult_t recvProxyRegBuffer(struct ncclProxyConnection* connection, s
 
 #if CUDART_VERSION >= 11070
   /* DMA-BUF support */
+  int dmabuf_fd = -1;
   if (resources->useDmaBuf) {
-    int dmabuf_fd;
     size_t dmaBufSize = info->size;
     ALIGN_SIZE(dmaBufSize, ncclOsGetPageSize());
     CUCHECKGOTO(cuMemGetHandleForAddressRange((void*)&dmabuf_fd, (CUdeviceptr)info->buffer, dmaBufSize,
@@ -2040,10 +2080,12 @@ static ncclResult_t recvProxyRegBuffer(struct ncclProxyConnection* connection, s
     NCCLCHECKGOTO(proxyState->ncclNet->regMrDmaBuf(resources->netRecvComm, (void*)info->buffer, info->size,
                                                    NCCL_PTR_CUDA, 0ULL, dmabuf_fd, &handle),
                   ret, peermem);
-    (void)close(dmabuf_fd);
     needReg = false;
   }
 peermem:
+  // Close the DMA-BUF fd on every exit path: the success path above and the
+  // regMrDmaBuf-failure fallthrough that may still register via regMr below.
+  if (dmabuf_fd != -1) (void)close(dmabuf_fd);
 #endif
   if (needReg) {
     // Non-dmabuf regMr does not support multiple physical segments

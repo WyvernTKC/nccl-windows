@@ -29,7 +29,6 @@ int64_t ncclParamEnqueueRearchEnable();
 int64_t ncclParamAllgathervEnable();
 int64_t ncclParamP2pLLThreshold();
 int64_t ncclParamChunkSize();
-int64_t ncclParamLaunchOrderImplicit();
 
 ncclResult_t ncclGroupJobLaunch(struct ncclIntruQueue<struct ncclAsyncJob, &ncclAsyncJob::next>* asyncJobsMain,
                                 volatile bool* groupAbortFlag);
@@ -47,17 +46,21 @@ ncclResult_t ncclLaunchKernel(struct ncclComm* comm, struct ncclKernelPlan* plan
 ncclResult_t ncclLaunchKernelAfter_NoCuda(struct ncclComm* comm, struct ncclKernelPlan* plan);
 ncclResult_t ncclLaunchFinish(struct ncclComm* comm);
 ncclResult_t ncclValidateCollConfigLaunchCompletionEvents(struct ncclComm* comm);
-ncclResult_t ncclPrepareTasks(struct ncclComm* comm, bool* algoNeedConnect, bool* needConnect, ncclSimInfo_t* simInfo);
+ncclResult_t ncclPrepareTasks(struct ncclComm* comm, bool* algoNeedConnect, bool* needConnect, bool* needGenkDevComm,
+                              ncclSimInfo_t* simInfo);
 ncclResult_t ncclTasksRegAndEnqueue(struct ncclComm* comm);
 
 static inline size_t ncclFuncSendCount(ncclFunc_t func, int nRanks, size_t count) {
-  return func == ncclFuncReduceScatter ? nRanks * count : count;
+  if (func == ncclFuncReduceScatter || func == ncclFuncAlltoAll) return nRanks * count;
+  return count;
 }
 static inline size_t ncclFuncRecvCount(ncclFunc_t func, int nRanks, size_t count) {
-  return func == ncclFuncAllGather ? nRanks * count : count;
+  if (func == ncclFuncAllGather || func == ncclFuncAlltoAll) return nRanks * count;
+  return count;
 }
 static inline size_t ncclFuncMaxSendRecvCount(ncclFunc_t func, int nRanks, size_t count) {
-  return func == ncclFuncAllGather || func == ncclFuncReduceScatter ? nRanks * count : count;
+  if (func == ncclFuncAllGather || func == ncclFuncReduceScatter || func == ncclFuncAlltoAll) return nRanks * count;
+  return count;
 }
 // Match the public AllGather in-place convention: each rank's input aliases
 // its own slice of the aggregate receive buffer.
@@ -66,8 +69,10 @@ static inline bool ncclAllGatherIsInPlace(const void* sendbuff, const void* recv
 }
 
 ncclResult_t ncclGetCollNetSupport(struct ncclComm* comm, struct ncclTaskColl* task, int* collNetSupport);
+ncclResult_t ncclGetCollNetSupport(struct ncclComm* comm, const struct ncclRawTaskColl* raw, int* collNetSupport);
+// tunerOobAllowed: every rank of the communicator makes this call, in the same order (see ncclTuningInput_t).
 ncclResult_t ncclGetAlgoInfo(struct ncclComm* comm, struct ncclTaskColl* task, int collNetSupport, int nvlsSupport,
-                             int numPipeOps, ncclSimInfo_t* simInfo = NULL);
+                             int numPipeOps, ncclSimInfo_t* simInfo = NULL, bool tunerOobAllowed = false);
 bool ncclTestBudget(struct ncclKernelPlanBudget* budget, int nWorkBatches, ssize_t nWorkBytes);
 
 void ncclAddWorkBatchToPlan(struct ncclComm* comm, struct ncclKernelPlan* plan, int channelId,

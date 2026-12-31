@@ -10,27 +10,44 @@
 #include "gin_barrier__types.h"
 
 #ifdef __CUDACC__
-template <typename Coop>
-NCCL_DEVICE_INLINE ncclGinBarrierSession<Coop>::ncclGinBarrierSession(
-  Coop coop, ncclGin net, ncclTeam team, ncclGinBarrierHandle handle, uint32_t barrierIndex)
-  : ncclGinBarrierSession_internal<Coop>{coop, net, team, handle, (int)barrierIndex} {
-  this->signal = handle.signal0 + barrierIndex * team.nRanks;
+template <typename Coop, unsigned backendMask>
+NCCL_DEVICE_INLINE ncclGinBarrierSession_BackendMask<Coop, backendMask>::ncclGinBarrierSession_BackendMask(
+  Coop coop, ncclGin_BackendMask<backendMask> net, ncclTeam team, ncclGinBarrierHandle handle, uint32_t barrierIndex)
+  : ncclGinBarrierSession_internal<Coop, backendMask>{coop, net, team, handle, (int)barrierIndex} {
+  this->signal = handle.signal0 + barrierIndex * ncclGinBarrierSlots(this->net._barrierOptions(), team.nRanks);
   this->fenceAllContexts = false;
 }
 #endif
 
 #ifdef __CUDACC__
-template <typename Coop>
-NCCL_DEVICE_INLINE ncclGinBarrierSession<Coop>::ncclGinBarrierSession(Coop coop, ncclGin net, ncclTeamTagRail,
-                                                                      uint32_t barrierIndex)
-  : ncclGinBarrierSession(coop, net, ncclTeamRail(net.comm), net.comm.railGinBarrier, barrierIndex) {}
+template <typename Coop, unsigned backendMask>
+NCCL_DEVICE_INLINE ncclGinBarrierSession_BackendMask<Coop, backendMask>::ncclGinBarrierSession_BackendMask(
+  Coop coop, ncclGin_BackendMask<backendMask> net, ncclTeamTagRail, uint32_t barrierIndex)
+  : ncclGinBarrierSession_BackendMask(coop, net, ncclTeamRail(net.comm), net.comm.railGinBarrier, barrierIndex) {}
+#endif
+
+#ifdef __CUDACC__
+template <typename Coop, unsigned backendMask>
+NCCL_DEVICE_INLINE ncclGinBarrierSession_BackendMask<Coop, backendMask>::ncclGinBarrierSession_BackendMask(
+  Coop coop, ncclGin_BackendMask<backendMask> net, ncclTeamTagWorld, uint32_t barrierIndex)
+  : ncclGinBarrierSession_BackendMask(coop, net, ncclTeamWorld(net.comm), net.comm.worldGinBarrier, barrierIndex) {}
 #endif
 
 #ifdef __CUDACC__
 template <typename Coop>
-NCCL_DEVICE_INLINE ncclGinBarrierSession<Coop>::ncclGinBarrierSession(Coop coop, ncclGin net, ncclTeamTagWorld,
+NCCL_DEVICE_INLINE ncclGinBarrierSession<Coop>::ncclGinBarrierSession(
+  Coop coop, ncclGin net, ncclTeam team, ncclGinBarrierHandle handle, uint32_t barrierIndex)
+  : ncclGinBarrierSession_BackendMask<Coop, NCCL_GIN_BACKEND_MASK_ALL>(coop, net, team, handle, barrierIndex) {}
+
+template <typename Coop>
+NCCL_DEVICE_INLINE ncclGinBarrierSession<Coop>::ncclGinBarrierSession(Coop coop, ncclGin net, ncclTeamTagRail tag,
                                                                       uint32_t barrierIndex)
-  : ncclGinBarrierSession(coop, net, ncclTeamWorld(net.comm), net.comm.worldGinBarrier, barrierIndex) {}
+  : ncclGinBarrierSession_BackendMask<Coop, NCCL_GIN_BACKEND_MASK_ALL>(coop, net, tag, barrierIndex) {}
+
+template <typename Coop>
+NCCL_DEVICE_INLINE ncclGinBarrierSession<Coop>::ncclGinBarrierSession(Coop coop, ncclGin net, ncclTeamTagWorld tag,
+                                                                      uint32_t barrierIndex)
+  : ncclGinBarrierSession_BackendMask<Coop, NCCL_GIN_BACKEND_MASK_ALL>(coop, net, tag, barrierIndex) {}
 #endif
 
 // All-contexts constructors: build a single-context gin (context 0) for the signal/wait
@@ -40,8 +57,7 @@ NCCL_DEVICE_INLINE ncclGinBarrierSession<Coop>::ncclGinBarrierSession(Coop coop,
 template <typename Coop>
 NCCL_DEVICE_INLINE ncclGinBarrierSession<Coop>::ncclGinBarrierSession(
   Coop coop, ncclGinAllContexts allCtx, ncclTeam team, ncclGinBarrierHandle handle, uint32_t barrierIndex)
-  : ncclGinBarrierSession_internal<Coop>{coop, ncclGin(allCtx.comm, 0), team, handle, (int)barrierIndex} {
-  this->signal = handle.signal0 + barrierIndex * team.nRanks;
+  : ncclGinBarrierSession(coop, ncclGin(allCtx.comm, 0), team, handle, barrierIndex) {
   this->fenceAllContexts = true;
 }
 #endif
@@ -66,10 +82,15 @@ NCCL_DEVICE_INLINE ncclGinBarrierSession<Coop>::~ncclGinBarrierSession() {}
 #endif
 
 #ifdef __CUDACC__
-template <typename Coop>
+template <typename Coop, unsigned backendMask>
 template <bool EnableTimeout>
-NCCL_DEVICE_INLINE ncclResult_t ncclGinBarrierSession_internal<Coop>::syncInternal(
+NCCL_DEVICE_INLINE ncclResult_t ncclGinBarrierSession_internal<Coop, backendMask>::syncInternal(
   Coop, cuda::memory_order ord, ncclGinFenceLevel fence, uint64_t timeoutCycles) {
+  // A backend that asked for the signal-efficient barrier runs the two-signal phase-bit barrier in syncPhase.
+  // Every other backend runs the per-peer barrier below.
+  if (this->net._barrierOptions() == NCCL_GIN_BARRIER_SIGNAL_EFFICIENT)
+    return this->template syncPhase<EnableTimeout>(ord, fence, timeoutCycles);
+
   uint64_t startCycle;
   ncclResult_t ret = ncclSuccess;
   this->coop.sync();
@@ -86,22 +107,23 @@ NCCL_DEVICE_INLINE ncclResult_t ncclGinBarrierSession_internal<Coop>::syncIntern
       for (int i = this->coop.thread_rank(); i < total; i += this->coop.size()) {
         int ctx = i / nPeers;
         int peer = i - ctx * nPeers;
-        ncclGin scratch(this->net.comm, ctx, this->net.resourceSharingMode);
+        ncclGin_BackendMask<backendMask> scratch(this->net.comm, ctx, this->net.resourceSharingMode);
         ncclGinRequest_t req;
         scratch.flushAsync(this->team, (uint32_t)peer, &req);
         scratch.wait(req, ncclCoopThread{}, ncclGin_None{}, order);
       }
+      this->coop.sync();
     } else {
       this->net.flush(this->coop, order);
     }
   };
-  auto signalPeer = [&](ncclGin& net, int peer) {
+  auto signalPeer = [&](ncclGin_BackendMask<backendMask>& net, int peer) {
     net.signal(this->team, peer, ncclGin_SignalInc{this->signal + this->team.rank}, ncclCoopThread(), ncclGin_None(),
                nccl::utility::releaseOrderOf(ord) != cuda::memory_order_relaxed ? cuda::thread_scope_thread :
                                                                                   cuda::thread_scope_system);
   };
 
-  auto waitForPeer = [&](ncclGin& net, int peer) -> ncclResult_t {
+  auto waitForPeer = [&](ncclGin_BackendMask<backendMask>& net, int peer) -> ncclResult_t {
     uint32_t* shadowPtr = (uint32_t*)net.getSignalShadowPtr(this->signal + peer);
     int waitVal = ++*shadowPtr;
     if NCCL_IF_CONSTEXPR (EnableTimeout) {
@@ -143,7 +165,7 @@ NCCL_DEVICE_INLINE ncclResult_t ncclGinBarrierSession_internal<Coop>::syncIntern
       int peerStep = i - ctx * nPeerSigs;
       int peer = 1 + this->team.rank + peerStep;
       if (this->team.nRanks <= peer) peer -= this->team.nRanks;
-      ncclGin scratch(this->net.comm, ctx, this->net.resourceSharingMode);
+      ncclGin_BackendMask<backendMask> scratch(this->net.comm, ctx, this->net.resourceSharingMode);
       signalPeer(scratch, peer);
     }
     NVCC_PRAGMA_UNROLL_DISABLED
@@ -152,7 +174,7 @@ NCCL_DEVICE_INLINE ncclResult_t ncclGinBarrierSession_internal<Coop>::syncIntern
       int peerStep = i - ctx * nPeerSigs;
       int peer = 1 + this->team.rank + peerStep;
       if (this->team.nRanks <= peer) peer -= this->team.nRanks;
-      ncclGin scratch(this->net.comm, ctx, this->net.resourceSharingMode);
+      ncclGin_BackendMask<backendMask> scratch(this->net.comm, ctx, this->net.resourceSharingMode);
       if ((ret = waitForPeer(scratch, peer)) != ncclSuccess) goto exit;
     }
   } else {
@@ -183,17 +205,168 @@ exit:
 #endif
 
 #ifdef __CUDACC__
-template <typename Coop>
-NCCL_DEVICE_INLINE void ncclGinBarrierSession<Coop>::sync(Coop coop, cuda::memory_order ord, ncclGinFenceLevel fence) {
+// Two-signal phase-bit barrier: every arrival increments one counting signal and the waiter compares it
+// against the cumulative arrivals it expects. Alternating between two slots prevents a rank that races into
+// the next barrier from inflating the count of the one its peers are still in. Kept separate from the
+// per-peer barrier above, at the cost of some duplication, so that body stays byte-for-byte unchanged.
+
+template <typename Coop, unsigned backendMask>
+template <bool EnableTimeout>
+NCCL_DEVICE_INLINE ncclResult_t ncclGinBarrierSession_internal<Coop, backendMask>::syncPhase(
+  cuda::memory_order ord, ncclGinFenceLevel fence, uint64_t timeoutCycles) {
+  uint64_t startCycle;
+  ncclResult_t ret = ncclSuccess;
+  int nCtx = this->fenceAllContexts ? (int)this->net.comm.ginContextCount : 1;
+  ncclGinBarrierState st = {0, 0};
+  this->coop.sync();
+
+  // Same flush as syncInternal's fenceFlush: the bound context, or every context when the fence spans all.
+  auto fenceFlush = [&](cuda::memory_order order) {
+    if (this->fenceAllContexts) {
+      int nPeers = this->team.nRanks;
+      int total = nCtx * nPeers;
+      NVCC_PRAGMA_UNROLL_DISABLED
+      for (int i = this->coop.thread_rank(); i < total; i += this->coop.size()) {
+        int ctx = i / nPeers;
+        int peer = i - ctx * nPeers;
+        ncclGin_BackendMask<backendMask> scratch(this->net.comm, ctx, this->net.resourceSharingMode);
+        ncclGinRequest_t req;
+        scratch.flushAsync(this->team, (uint32_t)peer, &req);
+        scratch.wait(req, ncclCoopThread{}, ncclGin_None{}, order);
+      }
+      this->coop.sync();
+    } else {
+      this->net.flush(this->coop, order);
+    }
+  };
+  // Load shadow state for one context and the arrival count that ends this barrier.
+  auto loadState = [&](ncclGin_BackendMask<backendMask>& net, int nArrivals) -> ncclGinBarrierState {
+    uint64_t s0 = *net.getSignalShadowPtr(this->signal + 0);
+    int phase = (int)(s0 >> ncclGinBarrierPhaseBit);
+    uint32_t seen = (uint32_t)(phase == 0 ? s0 : *net.getSignalShadowPtr(this->signal + 1));
+    return ncclGinBarrierState{phase, seen + (uint32_t)nArrivals};
+  };
+  // Record the arrivals just consumed and hand the next barrier the other slot.
+  auto storeState = [&](ncclGin_BackendMask<backendMask>& net, ncclGinBarrierState state) {
+    uint64_t* s0 = net.getSignalShadowPtr(this->signal + 0);
+    if (state.phase == 0) {
+      *s0 = (uint64_t(1) << ncclGinBarrierPhaseBit) | state.waitVal;
+    } else {
+      *net.getSignalShadowPtr(this->signal + 1) = state.waitVal;
+      *s0 &= ~(uint64_t(1) << ncclGinBarrierPhaseBit);
+    }
+  };
+  auto signalPeer = [&](ncclGin_BackendMask<backendMask>& net, int peer, int phase) {
+    net.signal(this->team, peer, ncclGin_SignalInc{this->signal + phase}, ncclCoopThread(), ncclGin_None(),
+               nccl::utility::releaseOrderOf(ord) != cuda::memory_order_relaxed ? cuda::thread_scope_thread :
+                                                                                  cuda::thread_scope_system);
+  };
+  auto waitArrivals = [&](ncclGin_BackendMask<backendMask>& net, ncclGinBarrierState state) -> ncclResult_t {
+    if NCCL_IF_CONSTEXPR (EnableTimeout) {
+      while (true) {
+        uint64_t got = net.readSignal(this->signal + state.phase, 32, nccl::utility::acquireOrderOf(ord));
+        if (nccl::utility::rollingLessEq(static_cast<uint64_t>(state.waitVal), got, 32)) break;
+        if (clock64() - startCycle >= timeoutCycles) return ncclTimeout;
+      }
+    } else {
+      net.waitSignal(ncclCoopThread(), this->signal + state.phase, state.waitVal, 32,
+                     nccl::utility::acquireOrderOf(ord));
+    }
+    return ncclSuccess;
+  };
+
+  if NCCL_IF_CONSTEXPR (EnableTimeout) {
+    startCycle = clock64();
+  }
+
+  if ((fence & ncclGinFenceLevel::Put) && !this->net._supportsStrongSignal()) {
+    fenceFlush(nccl::utility::acquireOrderOf(ord));
+  }
+
+  // Same signal/wait rotation and self-inclusion as syncInternal. nPeerSigs is also the count this rank
+  // receives: every other rank signals it regardless of the fence they asked for.
+  int nPeerSigs = (fence & ncclGinFenceLevel::Put) ? this->team.nRanks : this->team.nRanks - 1;
+  if (this->fenceAllContexts) {
+    // Signals on every context, as in syncInternal. Each context keeps its own phase in its own shadows.
+    int total = nCtx * nPeerSigs;
+    NVCC_PRAGMA_UNROLL_DISABLED
+    for (int i = this->coop.thread_rank(); i < total; i += this->coop.size()) {
+      int ctx = i / nPeerSigs;
+      int peerStep = i - ctx * nPeerSigs;
+      int peer = 1 + this->team.rank + peerStep;
+      if (this->team.nRanks <= peer) peer -= this->team.nRanks;
+      ncclGin_BackendMask<backendMask> scratch(this->net.comm, ctx, this->net.resourceSharingMode);
+      signalPeer(scratch, peer, loadState(scratch, nPeerSigs).phase);
+    }
+    // One counter per context, so the wait loop is over contexts only.
+    NVCC_PRAGMA_UNROLL_DISABLED
+    for (int ctx = this->coop.thread_rank(); ctx < nCtx; ctx += this->coop.size()) {
+      ncclGin_BackendMask<backendMask> scratch(this->net.comm, ctx, this->net.resourceSharingMode);
+      ncclResult_t r = waitArrivals(scratch, loadState(scratch, nPeerSigs));
+      if (r != ncclSuccess) ret = r;
+    }
+  } else {
+    st = loadState(this->net, nPeerSigs);
+    NVCC_PRAGMA_UNROLL_DISABLED
+    for (int i = this->coop.thread_rank(); i < nPeerSigs; i += this->coop.size()) {
+      int peer = 1 + this->team.rank + i;
+      if (this->team.nRanks <= peer) peer -= this->team.nRanks;
+      signalPeer(this->net, peer, st.phase);
+    }
+    // One counter, so thread 0 polls it and the trailing coop.sync() publishes its acquire. Only thread 0 can
+    // therefore return ncclTimeout; it records it rather than jumping past the coop-collective Get fence.
+    if (this->coop.thread_rank() == 0) {
+      ncclResult_t r = waitArrivals(this->net, st);
+      if (r != ncclSuccess) ret = r;
+    }
+  }
+
+  if (fence & ncclGinFenceLevel::Get) {
+    fenceFlush(nccl::utility::acquireOrderOf(ord));
+  }
+  this->coop.sync();
+  // Store after the sync, once every thread is past its load. Skip it on timeout.
+  if (ret == ncclSuccess) {
+    if (this->fenceAllContexts) {
+      NVCC_PRAGMA_UNROLL_DISABLED
+      for (int ctx = this->coop.thread_rank(); ctx < nCtx; ctx += this->coop.size()) {
+        ncclGin_BackendMask<backendMask> scratch(this->net.comm, ctx, this->net.resourceSharingMode);
+        storeState(scratch, loadState(scratch, nPeerSigs));
+      }
+    } else if (this->coop.thread_rank() == 0) {
+      storeState(this->net, st);
+    }
+  }
+  return ret;
+}
+#endif
+
+#ifdef __CUDACC__
+template <typename Coop, unsigned backendMask>
+NCCL_DEVICE_INLINE void ncclGinBarrierSession_BackendMask<Coop, backendMask>::sync(Coop coop, cuda::memory_order ord,
+                                                                                   ncclGinFenceLevel fence) {
   (void)(this->template syncInternal</*EnableTimeout=*/false>(coop, ord, fence, 0ULL));
 }
 #endif
 
 #ifdef __CUDACC__
+template <typename Coop, unsigned backendMask>
+NCCL_DEVICE_INLINE ncclResult_t ncclGinBarrierSession_BackendMask<Coop, backendMask>::sync(
+  Coop coop, cuda::memory_order ord, ncclGinFenceLevel fence, uint64_t timeoutCycles) {
+  return this->template syncInternal</*EnableTimeout=*/true>(coop, ord, fence, timeoutCycles);
+}
+#endif
+
+#ifdef __CUDACC__
+template <typename Coop>
+NCCL_DEVICE_INLINE void ncclGinBarrierSession<Coop>::sync(Coop coop, cuda::memory_order ord, ncclGinFenceLevel fence) {
+  ncclGinBarrierSession_BackendMask<Coop, NCCL_GIN_BACKEND_MASK_ALL>::sync(coop, ord, fence);
+}
+
 template <typename Coop>
 NCCL_DEVICE_INLINE ncclResult_t ncclGinBarrierSession<Coop>::sync(Coop coop, cuda::memory_order ord,
                                                                   ncclGinFenceLevel fence, uint64_t timeoutCycles) {
-  return this->template syncInternal</*EnableTimeout=*/true>(coop, ord, fence, timeoutCycles);
+  return ncclGinBarrierSession_BackendMask<Coop, NCCL_GIN_BACKEND_MASK_ALL>::sync(coop, ord, fence, timeoutCycles);
 }
 #endif
 

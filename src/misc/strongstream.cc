@@ -53,7 +53,7 @@ ncclResult_t ncclCudaContextTrack(struct ncclCudaContext** out, int launchOrderI
       p->launchOrderImplicitEverDisabled = !launchOrderImplicitEnabled;
       p->next = cxtListHead;
       cxtListHead = p;
-      NCCLCHECKGOTO(ncclStrongStreamConstruct(&p->launchOrder), result, leave);
+      NCCLCHECKGOTO(ncclStrongStreamConstruct(&p->launchOrder), result, fail);
       break;
     }
     if (p->hcontext == hcontext) {
@@ -70,9 +70,13 @@ ncclResult_t ncclCudaContextTrack(struct ncclCudaContext** out, int launchOrderI
     }
     p = p->next;
   }
-leave:
   *out = p;
-  return ncclSuccess;
+exit:
+  return result;
+fail:
+  cxtListHead = p->next;
+  delete p;
+  goto exit;
 }
 
 void ncclCudaContextDrop(struct ncclCudaContext* cxt) {
@@ -144,13 +148,20 @@ ncclResult_t ncclCudaGraphAddDestructor(struct ncclCudaGraph graph, cudaHostFn_t
 ////////////////////////////////////////////////////////////////////////////////
 
 ncclResult_t ncclStrongStreamConstruct(struct ncclStrongStream* ss) {
+  ncclResult_t result = ncclSuccess;
   CUDACHECK(cudaStreamCreateWithFlags(&ss->liveStream, cudaStreamNonBlocking));
 #if CUDART_VERSION >= 11030
   ss->everCaptured = false;
   ss->captureHead = nullptr;
-  CUDACHECK(cudaEventCreateWithFlags(&ss->serialEvent, cudaEventDisableTiming));
+  CUDACHECKGOTO(cudaEventCreateWithFlags(&ss->serialEvent, cudaEventDisableTiming), result, fail);
+exit:
 #endif
-  return ncclSuccess;
+  return result;
+#if CUDART_VERSION >= 11030
+fail:
+  CUDACHECKIGNORE(cudaStreamDestroy(ss->liveStream));
+  goto exit;
+#endif
 }
 
 ncclResult_t ncclStrongStreamDestruct(struct ncclStrongStream* ss) {
@@ -207,7 +218,7 @@ ncclResult_t ncclStrongStreamAcquire(struct ncclCudaGraph graph, struct ncclStro
         return ncclSuccess;
       } else {
         cudaStreamCaptureStatus status;
-        CUDACHECKGOTO(cudaStreamIsCapturing(cap->captureStream, &status), ret, do_unlock);
+        CUDACHECKGOTO(cudaStreamIsCapturing(cap->captureStream, &status), ret, fail);
         if (status == cudaStreamCaptureStatusActive) {
           pcap = &cap->next; // Active capture doesn't match, on to next.
         } else {
@@ -227,14 +238,27 @@ ncclResult_t ncclStrongStreamAcquire(struct ncclCudaGraph graph, struct ncclStro
     cap = spare;
     if (cap == nullptr) {
       cap = (struct ncclStrongStreamCapture*)calloc(1, sizeof(struct ncclStrongStreamCapture));
-      CUDACHECKGOTO(cudaStreamCreateWithFlags(&cap->captureStream, cudaStreamNonBlocking), ret, do_unlock);
+      if (cap == nullptr) {
+        WARN("Failed to allocate ncclStrongStreamCapture");
+        ret = ncclSystemError;
+        goto fail;
+      }
+      CUDACHECKGOTO(cudaStreamCreateWithFlags(&cap->captureStream, cudaStreamNonBlocking), ret, fail_free_cap);
     }
     cap->graphId = graph.graphId;
     cap->acquiredBy = localThreadId();
     // Push to capturing list.
     cap->next = ss->captureHead;
     ss->captureHead = cap;
+    goto do_unlock;
 
+  fail_free_cap:
+    free(cap);
+  fail:
+    if (spare != nullptr) {
+      (void)cudaStreamDestroy(spare->captureStream);
+      free(spare);
+    }
   do_unlock:
     if (concurrent) lock.unlock();
     if (ret != ncclSuccess) return ret;
@@ -390,48 +414,57 @@ ncclResult_t ncclStreamWaitStream(cudaStream_t a, cudaStream_t b, cudaEvent_t sc
 }
 
 ncclResult_t ncclStreamAdvanceToEvent(struct ncclCudaGraph g, cudaStream_t s, cudaEvent_t e) {
+  ncclResult_t ret = ncclSuccess;
+  cudaStream_t tmp = nullptr;
   if (g.graphId == ULLONG_MAX) {
     CUDACHECK(cudaStreamWaitEvent(s, e, 0));
   } else {
-    cudaStream_t tmp;
-    CUDACHECK(cudaStreamCreateWithFlags(&tmp, cudaStreamNonBlocking));
-    CUDACHECK(cudaStreamWaitEvent(tmp, e, 0));
-
     cudaStreamCaptureStatus status;
     cudaGraphNode_t const* nodes;
     size_t count = 0;
+    cudaError_t res;
+    CUDACHECK(cudaStreamCreateWithFlags(&tmp, cudaStreamNonBlocking));
+    // From here on, every failure must destroy the temporary stream.
+    CUDACHECKGOTO(cudaStreamWaitEvent(tmp, e, 0), ret, fail);
+
 #if CUDART_VERSION >= 13000
-    cudaError_t res = cudaStreamGetCaptureInfo_v3(tmp, &status, nullptr, nullptr, &nodes, nullptr, &count);
+    res = cudaStreamGetCaptureInfo_v3(tmp, &status, nullptr, nullptr, &nodes, nullptr, &count);
 #else
-    cudaError_t res = cudaStreamGetCaptureInfo_v2(tmp, &status, nullptr, nullptr, &nodes, &count);
+    res = cudaStreamGetCaptureInfo_v2(tmp, &status, nullptr, nullptr, &nodes, &count);
 #endif
 
 #if CUDART_VERSION >= 12030
     if (res == cudaErrorLossyQuery) {
       // CUDA is telling us the dependencies have edge annotations.
       cudaGraphEdgeData const* edges;
-      CUDACHECK(cudaStreamGetCaptureInfo_v3(tmp, &status, nullptr, nullptr, &nodes, &edges, &count));
-      CUDACHECK(cudaStreamUpdateCaptureDependencies_v2(s, (cudaGraphNode_t*)nodes, edges, count,
-                                                       cudaStreamSetCaptureDependencies));
+      CUDACHECKGOTO(cudaStreamGetCaptureInfo_v3(tmp, &status, nullptr, nullptr, &nodes, &edges, &count), ret, fail);
+      CUDACHECKGOTO(cudaStreamUpdateCaptureDependencies_v2(s, (cudaGraphNode_t*)nodes, edges, count,
+                                                           cudaStreamSetCaptureDependencies),
+                    ret, fail);
     }
 #else
     if (false) {
     }
 #endif
     else {
-      CUDACHECK(res /* = cudaStreamGetCaptureInfo_v2(...)*/);
+      CUDACHECKGOTO(res /* = cudaStreamGetCaptureInfo_v2(...)*/, ret, fail);
 #if CUDART_VERSION >= 13000
-      CUDACHECK(cudaStreamUpdateCaptureDependencies_v2(s, (cudaGraphNode_t*)nodes, nullptr, count,
-                                                       cudaStreamSetCaptureDependencies));
+      CUDACHECKGOTO(cudaStreamUpdateCaptureDependencies_v2(s, (cudaGraphNode_t*)nodes, nullptr, count,
+                                                           cudaStreamSetCaptureDependencies),
+                    ret, fail);
 #else
-      CUDACHECK(cudaStreamUpdateCaptureDependencies(s, (cudaGraphNode_t*)nodes, count,
-                                                    cudaStreamSetCaptureDependencies));
+      CUDACHECKGOTO(cudaStreamUpdateCaptureDependencies(s, (cudaGraphNode_t*)nodes, count,
+                                                        cudaStreamSetCaptureDependencies),
+                    ret, fail);
 #endif
     }
-
-    CUDACHECK(cudaStreamDestroy(tmp));
   }
-  return ncclSuccess;
+  if (tmp) CUDACHECK(cudaStreamDestroy(tmp));
+exit:
+  return ret;
+fail:
+  if (tmp) (void)cudaStreamDestroy(tmp);
+  goto exit;
 }
 
 ncclResult_t ncclStrongStreamSynchronize(struct ncclStrongStream* ss) {

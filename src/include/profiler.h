@@ -10,6 +10,7 @@
 
 #include <cuda_runtime.h>
 #include "nccl_profiler.h"
+#include "profiler_event.h"
 
 struct ncclProxyArgs;
 struct ncclKernelPlan;
@@ -25,9 +26,9 @@ struct ncclProfilerWorkOp {
   int channelId;
   uint64_t workCounter;
   int eActivationMask;
-  void* taskEventHandle;
+  struct ncclProfilerEventRef taskEventHandle;
   void* profilerContext;
-  void* kernelEventHandle;
+  struct ncclProfilerEventRef kernelEventHandle;
   // Captured per-op so a profiler thread shared across comm-split children
   // polls the correct (originating comm) buffers.
   struct ncclDevProfiler* workStarted;
@@ -54,6 +55,13 @@ struct ncclProfilerCommState {
   uint64_t symWorkCounter[MAXCHANNELS];
   // Shared with comm-split children when shareResources is set.
   struct ncclProfilerThread* profilerThread;
+  // What the plugin asked for during init on this communicator.
+  ncclProfilerConfig_t config;
+  // Whether this comm's profiler init() succeeded, and so whether its plugin
+  // reference must be released. Not inferrable from profilerContext itself: a
+  // stateless plugin may return NULL and succeed, and a plugin can stay loaded
+  // for other comms after failing this one.
+  bool contextValid;
 };
 
 enum groupApiState {
@@ -67,15 +75,64 @@ typedef struct ncclProfilerApiState {
   int profilerGroupDepth;
   int eActivationMask;
   groupApiState state;
-  void* groupApiEventHandle;
+  struct ncclProfilerEventRef groupApiEventHandle;
   // Tracks the latest API event handles for p2p/collectives
-  void* p2pApiEventHandle;
-  void* collApiEventHandle;
+  struct ncclProfilerEventRef p2pApiEventHandle;
+  struct ncclProfilerEventRef collApiEventHandle;
 } ncclProfilerApiState_t;
 
 extern thread_local ncclProfilerApiState_t ncclProfilerApiState;
 
+// Profiler linkage of one API call, snapshotted on the calling thread by ncclApiProfiler.
+// Task preparation may run on another thread, so it must not read the thread-local
+// ncclProfilerApiState; it carries this snapshot instead.
+struct ncclProfilerApiCtx {
+  int eActivationMask;        // event mask snapshot for the enclosing group
+  struct ncclProfilerEventRef groupApiEventHandle;  // ncclProfileGroupApi event this call belongs to
+  struct ncclProfilerEventRef apiEventHandle;       // ncclProfileCollApi / ncclProfileP2pApi event for this call
+  uint64_t userTag;           // per-call user profiler tag from the CollConfig (0 == untagged)
+};
+
+// Profiler API-event bracket for one collective/p2p/RMA API call. ncclApiProfilerStart opens
+// the group API event and the Coll/P2p API event for info->coll and snapshots their linkage in
+// ctx; ncclApiProfilerStop closes the API event. The destructor calls stop if it was not called
+// explicitly, so every early exit closes what start opened. Call ncclPlannerSetCapturingGraph
+// for the call's stream before start so the group API event reports graph capture correctly.
+//
+//   struct ncclApiProfiler profiler = {comm, info};
+//   NCCLCHECK(ncclApiProfilerStart(&profiler));
+//   ...
+//   NCCLCHECK(ncclApiProfilerStop(&profiler));
+struct ncclApiProfiler;
+ncclResult_t ncclApiProfilerStart(struct ncclApiProfiler* profiler);
+ncclResult_t ncclApiProfilerStop(struct ncclApiProfiler* profiler);
+
+struct ncclApiProfiler {
+  struct ncclComm* comm;
+  struct ncclInfo* info;
+  bool started;
+  struct ncclProfilerApiCtx ctx; // valid after ncclApiProfilerStart succeeds
+
+  ~ncclApiProfiler() {
+    (void)ncclApiProfilerStop(this);
+  }
+};
+
+// Copy an API call's profiler linkage onto a task (ncclTaskColl, ncclTaskBcast, ncclTaskP2p, ...).
+template <typename TaskT>
+inline void ncclTaskCaptureProfilerCtx(TaskT* task, const struct ncclProfilerApiCtx& ctx) {
+  task->eActivationMask = ctx.eActivationMask;
+  task->groupApiEventHandle = ctx.groupApiEventHandle;
+  task->apiEventHandle = ctx.apiEventHandle;
+  task->profilerTag = ctx.userTag;
+}
+
 extern int ncclProfilerEventMask;
+
+// Rebuilds the union of per-plugin masks and returns it. Plugins may write the
+// pointer init() gave them (exampleProfilerStart); this copies that into the
+// process-wide mask enqueue snapshots onto tasks.
+int ncclProfilerCurrentEventMask(void);
 
 // Out-of-band (RAS) override of the event mask; see profiler.cc.
 void ncclProfilerSetRasOverride(int mask);
@@ -109,6 +166,16 @@ ncclResult_t ncclProfilerStopGroupEvent(struct ncclKernelPlan* plan);
 ncclResult_t ncclProfilerStartTaskEvents(struct ncclKernelPlan* plan);
 ncclResult_t ncclProfilerStopTaskEvents(struct ncclKernelPlan* plan);
 
+// Launch events for the rearch schedulers (enqueue/task_sched), keyed by an
+// ncclSchedProfilerLaunch (enqueue/sched_profiler.h). Both accept a null launch.
+struct ncclSchedProfilerLaunch;
+// Before the driver launch: reserve the sym KernelCh counters in the kernel args, start the
+// ncclProfileGroup and ncclProfileColl events of an eager launch and post its KernelCh work, then
+// start ncclProfileKernelLaunch.
+ncclResult_t ncclProfilerSchedPreLaunch(struct ncclSchedProfilerLaunch* launch, cudaStream_t stream);
+// After the driver launch: stop ncclProfileKernelLaunch, then the group and collective events of
+// an eager launch. When a captured launch succeeded, register its per-replay callback.
+ncclResult_t ncclProfilerSchedPostLaunch(struct ncclSchedProfilerLaunch* launch, cudaStream_t stream, bool launched);
 // Proxy Op Start/Stop Event Wrappers
 ncclResult_t ncclProfilerStartProxyOpEvent(int sub, struct ncclProxyArgs* args);
 ncclResult_t ncclProfilerStopProxyOpEvent(int sub, struct ncclProxyArgs* args);
@@ -119,8 +186,8 @@ ncclResult_t ncclProfilerStartRecvProxyStepEvent(int sub, struct ncclProxyArgs* 
 ncclResult_t ncclProfilerStopProxyStepEvent(int sub, struct ncclProxyArgs* args, int stepId);
 
 // Proxy Control Start/Stop Events Wrappers
-ncclResult_t ncclProfilerStartProxyCtrlEvent(void* profilerContext, void** eHandle);
-ncclResult_t ncclProfilerStopProxyCtrlEvent(void* eHandle);
+ncclResult_t ncclProfilerStartProxyCtrlEvent(void* profilerContext, struct ncclProfilerEventRef* eHandle);
+ncclResult_t ncclProfilerStopProxyCtrlEvent(struct ncclProfilerEventRef* eHandle);
 
 // Kernel Channel Start/Stop Event Wrappers
 ncclResult_t ncclProfilerStartKernelChEvent(struct ncclProfilerWorkOp* op, uint64_t start);
@@ -130,12 +197,19 @@ ncclResult_t ncclProfilerStopKernelChEvent(struct ncclProfilerWorkOp* op, uint64
 ncclResult_t ncclProfilerRecordProxyOpEventState(int sub, struct ncclProxyArgs* args, ncclProfilerEventState_t eState);
 ncclResult_t ncclProfilerRecordProxyStepEventState(int sub, struct ncclProxyArgs* args, int stepId,
                                                    ncclProfilerEventState_t eState);
-ncclResult_t ncclProfilerRecordProxyCtrlEventState(void* eHandle, int appended, ncclProfilerEventState_t eState);
+ncclResult_t ncclProfilerRecordProxyCtrlEventState(struct ncclProfilerEventRef* eHandle, int appended,
+                                                   ncclProfilerEventState_t eState);
 
 // Profiler utility functions
 ncclResult_t ncclProfilerAddPidToProxyOp(struct ncclProxyOp* op);
 bool ncclProfilerPluginLoaded(void);
 uint8_t ncclProfilerDeviceMode(int eActivationMask);
+
+// GPU-clock probe (defined in device/onerank.cu): launches a 1-thread kernel
+// that writes the GPU globaltimer into *devOut (host-visible). Used by the
+// profiler thread's GPU->CPU time calibration when a plugin has asked for
+// NCCL-sourced timings.
+ncclResult_t ncclProfilerProbeGpuClock(unsigned long long* devOut, cudaStream_t stream);
 
 // Dedicated profiler thread API
 ncclResult_t ncclProfilerThreadCreate(struct ncclComm* comm, struct ncclComm* parent);
@@ -164,11 +238,13 @@ struct ncclCeBatchOpsParams;
 ncclResult_t ncclProfilerStartCeCollEvent(struct ncclComm* comm, struct ncclCeCollArgs* args, cudaStream_t stream);
 ncclResult_t ncclProfilerStopCeCollEvent(struct ncclComm* comm, struct ncclCeCollArgs* args, cudaStream_t stream);
 ncclResult_t ncclProfilerStartCeSyncEvent(struct ncclComm* comm, struct ncclCeCollArgs* args, cudaStream_t stream,
-                                          void** ceSyncHandle);
-ncclResult_t ncclProfilerStopCeSyncEvent(struct ncclComm* comm, void* ceSyncHandle, cudaStream_t stream);
+                                          struct ncclProfilerEventRef* ceSyncHandle);
+ncclResult_t ncclProfilerStopCeSyncEvent(struct ncclComm* comm, struct ncclProfilerEventRef* ceSyncHandle,
+                                         cudaStream_t stream);
 ncclResult_t ncclProfilerStartCeBatchEvent(struct ncclComm* comm, struct ncclCeCollArgs* args,
                                            struct ncclCeBatchOpsParams* params, cudaStream_t stream,
-                                           void** ceBatchHandle);
-ncclResult_t ncclProfilerStopCeBatchEvent(struct ncclComm* comm, void* ceBatchHandle, cudaStream_t stream);
+                                           struct ncclProfilerEventRef* ceBatchHandle);
+ncclResult_t ncclProfilerStopCeBatchEvent(struct ncclComm* comm, struct ncclProfilerEventRef* ceBatchHandle,
+                                          cudaStream_t stream);
 
 #endif

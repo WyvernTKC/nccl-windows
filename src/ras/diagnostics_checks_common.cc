@@ -16,8 +16,11 @@
 #include "comm.h"
 #include "compiler.h"
 #include "diagnostics_checks_common.h"
+#include "../diagnostics.h"
+#include "graph/topo.h"
 #include "ras_internal.h"
 #include "transport.h"
+#include "transport/net_ib/common.h"
 
 void rasDiagnosticsCommSnapshotInit(struct rasDiagnosticsCommSnapshot* snapshot, const struct ncclComm* comm) {
   snapshot->rank.commId.commHash = comm->commHash;
@@ -30,6 +33,13 @@ void rasDiagnosticsCommSnapshotInit(struct rasDiagnosticsCommSnapshot* snapshot,
   snapshot->busId = comm->busId;
   snapshot->localRank = comm->localRank;
   snapshot->localRanks = comm->localRanks;
+  snapshot->hostHash = comm->peerInfo[comm->rank].hostHash;
+  const char* netPlugin = comm->ncclNet != nullptr ? comm->ncclNet->name : nullptr;
+  snprintf(snapshot->netPlugin, sizeof(snapshot->netPlugin), "%s", netPlugin != nullptr ? netPlugin : "");
+  snapshot->netIbVerbs = ncclDiagNetIsIbPlugin(netPlugin);
+  snapshot->netMergeByRail = false;
+  snapshot->netProps = nullptr;
+  snapshot->nNetProps = 0;
 }
 
 int rasDiagnosticsCommIdCompare(const struct rasCommId* id1, const struct rasCommId* id2) {
@@ -56,20 +66,134 @@ size_t rasDiagnosticsLocalRecordStride(size_t checkDataSize) {
 }
 
 static ncclResult_t rasDiagnosticsFillLocalRecord(char* record, const struct rasDiagnosticsCommSnapshot* snapshot,
-                                                  rasDiagnosticsFillLocalDataFn fillCheckData) {
-  memcpy(record, &snapshot->rank, sizeof(snapshot->rank));
+                                                  rasDiagnosticsFillLocalDataFn fillCheckData,
+                                                  rasDiagnosticsScope scope) {
+  struct rasDiagnosticsRankHeader header = snapshot->rank;
+
+  // The host and the GPU or process in place of the communicator's, so that each of its communicators gives the same.
+  if (scope != RAS_DIAG_SCOPE_COMM) {
+    header.commId.hostHash = getHostHash();
+    header.commId.pidHash = scope == RAS_DIAG_SCOPE_DEVICE ? (uint64_t)snapshot->busId : getPidHash();
+  }
+  memcpy(record, &header, sizeof(header));
 
   NCCLCHECK(fillCheckData(snapshot, record + sizeof(struct rasDiagnosticsRankHeader)));
   return ncclSuccess;
 }
 
+// The plugin reports the speed a port had when it was opened. The built-in IB plugin also tracks the
+// current speed, so use that where it is available.
+static void rasDiagnosticsNetApplyLiveSpeed(struct rasDiagnosticsCommSnapshot* snapshot) {
+  for (int d = 0; d < snapshot->nNetProps; d++) {
+    struct ncclTopoNetPropertiesSnapshot* props = snapshot->netProps + d;
+    const int ibDev = props->vProps.ndevs == 1 ? props->vProps.devs[0] : -1;
+    if (!props->propertiesValid || ibDev < 0 || ibDev >= ncclNIbDevs) continue;
+    const uint64_t speed = COMPILER_ATOMIC_LOAD(&ncclIbDevs[ibDev].currSpeed, std::memory_order_relaxed);
+    if (speed > 0 && speed <= (uint64_t)INT_MAX) props->speed = (int)speed;
+  }
+}
+
+// The merge policy NCCL applied when it built the topology of this communicator.
+static bool rasDiagnosticsNetMergesByRail(struct ncclComm* comm) {
+  int mergePolicy = NCCL_NET_MERGE_POLICY_ALL;
+  if (comm->topo == nullptr || comm->topo->nodes[CPU].count == 0) return false;
+  NOWARN(ncclTopoGetMergePolicy(&mergePolicy, comm->minCompCap, comm->topo->nodes[CPU].nodes[0].cpu.arch), NCCL_ENV);
+  return mergePolicy == NCCL_NET_MERGE_POLICY_RAIL;
+}
+
+ncclResult_t rasDiagnosticsGetNetPropertiesSnapshot(struct ncclComm* comm, bool requireCommInitialized,
+                                                    struct ncclTopoNetPropertiesSnapshot** snapshots, int* nSnapshots) {
+  if (comm == nullptr || snapshots == nullptr || nSnapshots == nullptr) {
+    WARN("invalid arguments for network properties snapshot");
+    return ncclInvalidArgument;
+  }
+  *snapshots = nullptr;
+  *nSnapshots = 0;
+
+  if (requireCommInitialized) {
+    ncclResult_t initState = COMPILER_ATOMIC_LOAD(&comm->initState, std::memory_order_acquire);
+    if (initState != ncclSuccess) return initState;
+  }
+  ncclNet_t* net = comm->ncclNet;
+  if (net == nullptr) return ncclSuccess;
+  if (net->devices == nullptr || net->getProperties == nullptr) {
+    WARN("network plugin has invalid properties callbacks");
+    return ncclInvalidArgument;
+  }
+  return ncclTopoGetPluginPropertiesSnapshot(net->devices, net->getProperties, snapshots, nSnapshots);
+}
+
+ncclResult_t rasDiagnosticsCollectCommSnapshots(const struct rasDiagnosticsContext* ctx, bool collectNetDevices,
+                                                struct rasDiagnosticsCommSnapshot** snapshots, int* nSnapshots) {
+  ncclUniquePtr<struct rasDiagnosticsCommSnapshot> result;
+
+  *snapshots = nullptr;
+  *nSnapshots = 0;
+  std::lock_guard<std::mutex> lock(ncclCommsMutex);
+  for (int i = 0; i < nNcclComms; i++) {
+    struct ncclComm* comm = ncclComms[i];
+    if (comm != nullptr && rasDiagnosticsCommMatchesContext(ctx, comm)) (*nSnapshots)++;
+  }
+  if (*nSnapshots == 0) return ncclSuccess;
+  NCCLCHECK(ncclCalloc(result, *nSnapshots));
+  for (int i = 0, j = 0; i < nNcclComms && j < *nSnapshots; i++) {
+    struct ncclComm* comm = ncclComms[i];
+    if (comm != nullptr && rasDiagnosticsCommMatchesContext(ctx, comm)) {
+      struct rasDiagnosticsCommSnapshot* snapshot = result.get() + j++;
+      rasDiagnosticsCommSnapshotInit(snapshot, comm);
+      // Comm-scoped checks run during initialization; external requests require it to finish.
+      if (collectNetDevices && snapshot->netIbVerbs) {
+        (void)rasDiagnosticsGetNetPropertiesSnapshot(comm, /*requireCommInitialized=*/!ctx->hasCommFilter,
+                                                     &snapshot->netProps, &snapshot->nNetProps);
+        if (comm->ncclNet == &ncclNetIb) rasDiagnosticsNetApplyLiveSpeed(snapshot);
+        if (snapshot->nNetProps > 0) snapshot->netMergeByRail = rasDiagnosticsNetMergesByRail(comm);
+      }
+    }
+  }
+  *snapshots = result.release();
+  return ncclSuccess;
+}
+
+void rasDiagnosticsFreeCommSnapshots(struct rasDiagnosticsCommSnapshot* snapshots, int nSnapshots) {
+  if (snapshots == nullptr) return;
+  for (int i = 0; i < nSnapshots; i++) {
+    free(snapshots[i].netProps);
+  }
+  free(snapshots);
+}
+
+// A GPU or process is named by its rank in the first of its communicators in this order: the largest (normally the one
+// over the whole job, whose ranks users know), then by hash and rank, whatever order they were created in.
+int rasDiagnosticsRankHintOrder(const struct rasDiagnosticsRankHeader* a, const struct rasDiagnosticsRankHeader* b) {
+  if (a->commNRanks != b->commNRanks) return a->commNRanks > b->commNRanks ? -1 : 1;
+  if (a->commId.commHash != b->commId.commHash) return a->commId.commHash < b->commId.commHash ? -1 : 1;
+  if (a->commRank != b->commRank) return a->commRank < b->commRank ? -1 : 1;
+  if (a->commId.hostHash != b->commId.hostHash) return a->commId.hostHash < b->commId.hostHash ? -1 : 1;
+  return a->commId.pidHash < b->commId.pidHash ? -1 : (a->commId.pidHash > b->commId.pidHash ? 1 : 0);
+}
+
+// Snapshots taken without net devices own no memory, so they can be copied over each other.
+static int rasDiagnosticsReduceSnapshots(struct rasDiagnosticsCommSnapshot* snapshots, int nSnapshots,
+                                         rasDiagnosticsScope scope) {
+  int nKept = 0;
+
+  for (int i = 0; i < nSnapshots; i++) {
+    int k = 0;
+    while (k < nKept && scope == RAS_DIAG_SCOPE_DEVICE && snapshots[k].busId != snapshots[i].busId) k++;
+    if (k == nKept) snapshots[nKept++] = snapshots[i];
+    else if (rasDiagnosticsRankHintOrder(&snapshots[i].rank, &snapshots[k].rank) < 0) snapshots[k] = snapshots[i];
+  }
+  return nKept;
+}
+
 ncclResult_t rasDiagnosticsCollectLocalRecords(const struct rasDiagnosticsContext* ctx, size_t checkDataSize,
                                                rasDiagnosticsFillLocalDataFn fillCheckData,
-                                               struct rasDiagnosticsLocalData* data) {
-  ncclUniquePtr<struct rasDiagnosticsCommSnapshot> snapshots;
+                                               struct rasDiagnosticsLocalData* data, rasDiagnosticsScope scope) {
+  ncclResult_t ret = ncclSuccess;
+  struct rasDiagnosticsCommSnapshot* snapshotData = nullptr;
   ncclUniquePtr<char> records;
   size_t recordStride;
-  int nRecords = 0;
+  int nSnapshots = 0, nRecords;
   size_t nBytes;
 
   if (data == nullptr) {
@@ -93,48 +217,32 @@ ncclResult_t rasDiagnosticsCollectLocalRecords(const struct rasDiagnosticsContex
     return ncclInternalError;
   }
 
-  {
-    std::lock_guard<std::mutex> lock(ncclCommsMutex);
-
-    for (int i = 0; i < nNcclComms; i++) {
-      struct ncclComm* comm = ncclComms[i];
-      if (comm == nullptr) continue;
-      if (!COMPILER_ATOMIC_LOAD(&comm->peerInfoValid, std::memory_order_acquire)) continue;
-      if (!rasDiagnosticsCommMatchesContext(ctx, comm)) continue;
-      nRecords++;
-    }
-
-    if (nRecords == 0) return ncclSuccess;
-    if ((size_t)nRecords > (size_t)INT_MAX / recordStride) {
-      WARN("RAS diagnostics check local data too large");
-      return ncclInternalError;
-    }
-
-    NCCLCHECK(ncclCalloc(snapshots, nRecords));
-    for (int i = 0, recordIdx = 0; i < nNcclComms && recordIdx < nRecords; i++) {
-      struct ncclComm* comm = ncclComms[i];
-      if (comm == nullptr) continue;
-      if (!COMPILER_ATOMIC_LOAD(&comm->peerInfoValid, std::memory_order_acquire)) continue;
-      if (!rasDiagnosticsCommMatchesContext(ctx, comm)) continue;
-      rasDiagnosticsCommSnapshotInit(snapshots.get() + recordIdx, comm);
-      recordIdx++;
-    }
+  NCCLCHECK(rasDiagnosticsCollectCommSnapshots(ctx, /*collectNetDevices=*/false, &snapshotData, &nSnapshots));
+  if (nSnapshots == 0) return ncclSuccess;
+  nRecords = scope == RAS_DIAG_SCOPE_COMM ? nSnapshots : rasDiagnosticsReduceSnapshots(snapshotData, nSnapshots, scope);
+  if ((size_t)nRecords > (size_t)INT_MAX / recordStride) {
+    WARN("RAS diagnostics check local data too large");
+    ret = ncclInternalError;
+    goto exit;
   }
 
   nBytes = (size_t)nRecords * recordStride;
-  NCCLCHECK(ncclCalloc(records, nBytes));
+  NCCLCHECKGOTO(ncclCalloc(records, nBytes), ret, exit);
 
   // Check-specific probes consume snapshots after releasing ncclCommsMutex.
   for (int recordIdx = 0; recordIdx < nRecords; recordIdx++) {
-    NCCLCHECK(rasDiagnosticsFillLocalRecord(records.get() + recordIdx * recordStride, snapshots.get() + recordIdx,
-                                            fillCheckData));
+    NCCLCHECKGOTO(rasDiagnosticsFillLocalRecord(records.get() + recordIdx * recordStride, snapshotData + recordIdx,
+                                                fillCheckData, scope),
+                  ret, exit);
   }
 
   data->records = records.release();
   data->recordsBytes = (int)nBytes;
   data->recordStride = (int)recordStride;
   data->nRecords = nRecords;
-  return ncclSuccess;
+exit:
+  rasDiagnosticsFreeCommSnapshots(snapshotData, nSnapshots);
+  return ret;
 }
 
 const struct rasDiagnosticsRankHeader* rasDiagnosticsRankHeaderFromRecord(const char* record) {

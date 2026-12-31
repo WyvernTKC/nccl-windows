@@ -12,17 +12,22 @@
 #include "nccl.h"
 #include "nccl_common.h"
 
+#include "tuner/tuner_v8.h"
+#include "tuner/tuner_v7.h"
 #include "tuner/tuner_v6.h"
 #include "tuner/tuner_v5.h"
 #include "tuner/tuner_v4.h"
 #include "tuner/tuner_v3.h"
 #include "tuner/tuner_v2.h"
 
-typedef ncclTuner_v6_t ncclTuner_t;
-typedef ncclTunerConstants_v5_t ncclTunerConstants_t;
-typedef ncclNvlDomainInfo_v6_t ncclNvlDomainInfo_t;
+typedef ncclTuner_v8_t ncclTuner_t;
+typedef ncclTunerConstants_v8_t ncclTunerConstants_t;
+typedef ncclNvlDomainInfo_v8_t ncclNvlDomainInfo_t;
+typedef ncclOob_v8_t ncclOob_t;
+typedef ncclOobOps_v8_t ncclOobOps_t;
 
-#define NCCL_TUNER_PLUGIN_SYMBOL "ncclTunerPlugin_v6"
+#define NCCL_TUNER_PLUGIN_SYMBOL "ncclTunerPlugin_v8"
+#define NCCL_OOB_OPS_VERSION NCCL_OOB_OPS_VERSION_V8
 
 #define NCCL_ALGO_UNDEF -1
 #define NCCL_ALGO_TREE 0
@@ -52,7 +57,8 @@ typedef ncclNvlDomainInfo_v6_t ncclNvlDomainInfo_t;
 #define NCCL_AMPERE_COMPCAP_IDX 1
 #define NCCL_HOPPER_COMPCAP_IDX 2
 #define NCCL_BLACKWELL_COMPCAP_IDX 3
-#define NCCL_NUM_COMPCAPS NCCL_NUM_COMPCAPS_V5
+#define NCCL_RUBIN_COMPCAP_IDX 4
+#define NCCL_NUM_COMPCAPS NCCL_NUM_COMPCAPS_V7
 
 #define NCCL_TUNING_SCALE_1NODE 0
 #define NCCL_TUNING_SCALE_2NODES 1

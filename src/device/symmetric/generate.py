@@ -58,7 +58,30 @@ reductions = ["AllReduce","ReduceScatter"]
 all_reds = ["sum", "avg"]
 all_tys = ["f32","f16","bf16","f8e4m3","f8e5m2"]
 gin_algos = ["RailA2A_LsaLD", "RailA2A_LsaLDMC", "RailRing_LsaSTMC"]
+# The CFT AlltoAll kernels are user-facing kernel IDs, each backed by one generated kernel, so that each only carries its own
+# registers and shared memory. They all enter through one device function,
+# ncclSymkRun_AlltoAll_Generic<Profile, Transport, Hier> (src/device/symmetric/alltoall/alltoall_generic.cuh); an ID differs
+# from another by its template arguments. Flat: the CFT team is the communicator (no GIN). RailDirect: it is several NVLink
+# domains (GIN over the rail).
+# The kernel is layered in src/device/symmetric/alltoall/: an ordering (order.cuh), the routes (nvl.cuh,
+# hier_nvl_gin.cuh) and the transport (transport_cft.cuh).
+a2a_entry = "AlltoAll_Generic"  # ncclSymkRun_<this>, the shared device entry
+# algo (the part of ncclSymkKernelId_AlltoAll_<algo>) -> template arguments (transport, Hier).
+# A new AlltoAll kernel of this entry is a new row, with its own transport.
+a2a_cft_kernels = {
+  "RailDirect_Cft_Simple": ("ncclSymkA2ANvlTransport", "true"),
+  "Flat_Cft_Simple":          ("ncclSymkA2ANvlTransport", "false"),
+}
+
+def is_a2a_cft(k):
+  return k.coll == "AlltoAll" and k.algo in a2a_cft_kernels
+
+alltoall_gin_algos = ["LL", "RailDirect_Cft_Simple"]
+
+def is_gin_kernel(k):
+  return k.algo in gin_algos or (k.coll == "AlltoAll" and k.algo in alltoall_gin_algos)
 tma_algos = ["TmaST", "TmaSTMC", "TmaLD", "RSxTmaLD_AGxTmaST"]
+cft_algos = ["RailA2A_Cft"]
 
 nvls_algos_by_coll = {
   "AllReduce": ["AGxLLMC_R","RSxLDMC_AGxSTMC"],
@@ -69,6 +92,7 @@ ldmc_algos = ["RSxLDMC_AGxSTMC", "LDMC", "RailA2A_LsaLDMC"]
 coll_to_lower = {
   "AllGather": "all_gather",
   "AllReduce": "all_reduce",
+  "AlltoAll": "alltoall",
   "ReduceScatter": "reduce_scatter"
 }
 
@@ -97,8 +121,11 @@ ty_to_cxxtype = {
 }
 
 def enumerate_kernels():
-  for algo in ["LL","LLMC","ST","STMC","TmaST","TmaSTMC","RailRing_LsaSTMC"]:
+  for algo in ["LL","LLMC","ST","STMC","TmaST","TmaSTMC","RailRing_LsaSTMC"] + cft_algos:
     yield Rec(coll="AllGather", algo=algo)
+  yield Rec(coll="AlltoAll", algo="LL")
+  for algo in a2a_cft_kernels:
+    yield Rec(coll="AlltoAll", algo=algo)
   for red in all_reds:
     for ty in all_tys:
       for algo in ["AGxLL_R","AGxLLMC_R","RSxLD_AGxST","RSxLDMC_AGxSTMC","RSxTmaLD_AGxTmaST"]:
@@ -110,10 +137,16 @@ def enumerate_kernels():
 
 def required_cuda(k):
   cudart, arch, specific_sms  = 0, 600, None
+  if k.algo in cft_algos:
+    cudart, arch = 13030, 1000
   is_tma = k.algo in tma_algos
   if is_tma:
     cudart = max(cudart, 12000)
     arch = 900
+  if is_a2a_cft(k):
+    # CFT needs CUDA 13.3 and sm_100.
+    cudart = max(cudart, 13030)
+    arch = 1000
   is_nvls = k.algo in nvls_algos_by_coll.get(k.coll, [])
   if is_nvls:
     cudart = max(cudart, 12010)
@@ -132,12 +165,26 @@ def required_cuda(k):
 
 ################################################################################
 
+def alltoall_gin_fbase(k):
+  if k.coll == "AlltoAll" and k.algo == "LL": return "alltoall_LL"
+  if is_a2a_cft(k): return "alltoall_generic"
+  return None
+
+# The A2A kernel is layered in its own directory; its generated .cu keeps a flat name.
+def kernel_header(fbase):
+  return "alltoall/alltoall_generic" if fbase == "alltoall_generic" else fbase
+
 def kernel_fbase(k):
-  return coll_to_lower[k.coll] + ("_gin" if k.algo in gin_algos else "")
+  fbase = alltoall_gin_fbase(k)
+  if fbase is not None: return fbase
+  return coll_to_lower[k.coll] + ("_cft" if k.algo in cft_algos else "_gin" if is_gin_kernel(k) else "")
 
 def kernel_fname(k):
+  fbase = alltoall_gin_fbase(k)
+  if fbase is not None: return fbase + '.cu'
   parts = [coll_to_lower[k.coll]]
-  if k.algo in gin_algos: parts += ['gin']
+  if is_gin_kernel(k): parts += ['gin']
+  if k.algo in cft_algos: parts += ['cft']
   if k.coll in reductions:
     if k.algo in ldmc_algos and k.ty.startswith('f8'):
       parts += [k.red, k.ty, k.algo]
@@ -182,11 +229,14 @@ def kernel_cname_profile(k):
 
 def instantiate(k, profile):
   cudart_cond, arch_cond = kernel_conds(k)
-  id = k.coll + '_' + k.algo
+  id = a2a_entry if is_a2a_cft(k) else k.coll + '_' + k.algo
   cname = kernel_cname_profile(k) if profile else kernel_cname(k)
   prof = 'true' if profile else 'false'
   if k.coll in reductions:
     targs = '<{prof}, {red}, {ty}>'.format(prof=prof, red=red_to_Func[k.red], ty=ty_to_cxxtype[k.ty])
+  elif is_a2a_cft(k):
+    transport, hierarchical = a2a_cft_kernels[k.algo]
+    targs = '<{prof}, {transport}, {hierarchical}>'.format(prof=prof, transport=transport, hierarchical=hierarchical)
   else:
     targs = '<{prof}>'.format(prof=prof)
 
@@ -252,8 +302,8 @@ def partition(vals, keyfn):
   return ans
 
 
-# When exclude_gin (Windows), do not generate or reference any GIN kernels.
-kernels_to_build = [k for k in enumerate_kernels() if not (exclude_gin and k.algo in gin_algos)]
+# When exclude_gin (Windows), do not generate or reference any GIN kernels, nor the CFT AlltoAll kernels.
+kernels_to_build = [k for k in enumerate_kernels() if not (exclude_gin and (is_gin_kernel(k) or is_a2a_cft(k)))]
 kernels_by_file = partition(kernels_to_build, lambda k: (kernel_fname(k), kernel_fbase(k)))
 
 # Add dependency only files (e.g. allreduce.cu)
@@ -270,7 +320,7 @@ for (fname, fbase), ks in kernels_by_file.items():
   with open(os.path.join(gensrc, fname), "w") as f:
     emitln(f, '#include "sym_kernels.h"')
     emitln(f, '#include "symmetric/kernel.cuh"')
-    emitln(f, '#include "symmetric/{fbase}.cuh"'.format(fbase=fbase))
+    emitln(f, '#include "symmetric/{hdr}.cuh"'.format(hdr=kernel_header(fbase)))
     for k in ks:
       emitln(f, instantiate(k, profile=False))
   if ks:
@@ -279,7 +329,7 @@ for (fname, fbase), ks in kernels_by_file.items():
     with open(os.path.join(gensrc, pfname), "w") as f:
       emitln(f, '#include "sym_kernels.h"')
       emitln(f, '#include "symmetric/kernel.cuh"')
-      emitln(f, '#include "symmetric/{fbase}.cuh"'.format(fbase=fbase))
+      emitln(f, '#include "symmetric/{hdr}.cuh"'.format(hdr=kernel_header(fbase)))
       for k in ks:
         emitln(f, instantiate(k, profile=True))
 
@@ -319,6 +369,7 @@ with open(os.path.join(gensrc, "sym_kernels_host.cc"), "w") as f:
   emitln(f, '')
 
   emitln(f, 'int ncclSymkKernelMaxDynamicSmem[%d];' % len(kernel_list))
+  emitln(f, 'int ncclSymkKernelMaxThreads[%d];' % len(kernel_list))
   emitln(f, '')
 
   emitln(f, 'int ncclSymkGetKernelIndex(ncclSymkKernelId id, int red, ncclDataType_t ty) {')
@@ -375,4 +426,3 @@ if os.environ.get("NCCL_USE_CMAKE", "0") != "1":
           "\n"
           .format(src=src, fbase=fbase, gencode=gencode)
         )
-

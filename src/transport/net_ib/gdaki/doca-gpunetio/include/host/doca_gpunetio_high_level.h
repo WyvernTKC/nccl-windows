@@ -64,6 +64,7 @@ enum doca_gpu_verbs_mem_reg_type {
 enum doca_gpu_verbs_qp_init_attr_flags_hl {
     DOCA_GPUNETIO_VERBS_QP_INIT_ATTR_FLAGS_NONE = 0,
     DOCA_GPUNETIO_VERBS_QP_INIT_ATTR_FLAGS_SUPPORT_DATA_DIRECT = (1u << 0),
+    DOCA_GPUNETIO_VERBS_QP_INIT_ATTR_FLAGS_PREFER_UAR_SHARING = (1u << 1),
 };
 
 struct doca_gpu_verbs_qp_init_attr_hl {
@@ -90,7 +91,8 @@ struct doca_gpu_verbs_qp_init_attr_hl {
     enum doca_verbs_qp_ordering_semantic ordering_semantic;
     uint32_t flags;
     doca_verbs_comp_channel_t *comp_channel;
-    uint8_t reserved3[4];
+    uint16_t rq_nwqe;
+    uint8_t reserved3[2];
 } __attribute__((__aligned__(8))) __attribute__((__packed__));
 
 struct doca_gpu_verbs_qp_hl {
@@ -114,6 +116,11 @@ struct doca_gpu_verbs_qp_hl {
 
     // QP GPUNetIO Object
     struct doca_gpu_verbs_qp *qp_gverbs;
+
+    // Receive CQ ownership
+    doca_verbs_cq_t *cq_rq;
+    void *cq_rq_umem_cpu_ptr;
+    doca_verbs_umem_t *cq_rq_umem;
 };
 
 struct doca_gpu_verbs_qp_group_hl {
@@ -129,6 +136,7 @@ struct doca_gpu_verbs_umem_hl {
     uint32_t refcount;
     doca_verbs_umem_t *umem;
     enum doca_gpu_verbs_mem_reg_type mreg_type;
+    bool is_system_malloc;
 };
 
 struct doca_gpu_verbs_qp_list_hl {
@@ -138,6 +146,8 @@ struct doca_gpu_verbs_qp_list_hl {
     struct doca_gpu_verbs_umem_hl *cq_dbr_umem;
     struct doca_gpu_verbs_umem_hl *sq_umem;
     struct doca_gpu_verbs_umem_hl *sq_dbr_umem;
+    struct doca_gpu_verbs_umem_hl *rq_cq_umem;
+    struct doca_gpu_verbs_umem_hl *rq_cq_dbr_umem;
 };
 
 struct doca_gpu_verbs_qp_group_list_hl {
@@ -147,6 +157,8 @@ struct doca_gpu_verbs_qp_group_list_hl {
     struct doca_gpu_verbs_umem_hl *cq_dbr_umem;
     struct doca_gpu_verbs_umem_hl *sq_umem;
     struct doca_gpu_verbs_umem_hl *sq_dbr_umem;
+    struct doca_gpu_verbs_umem_hl *rq_cq_umem;
+    struct doca_gpu_verbs_umem_hl *rq_cq_dbr_umem;
 };
 
 /**
@@ -186,6 +198,9 @@ doca_error_t doca_gpu_verbs_destroy_qp_hl(struct doca_gpu_verbs_qp_hl *qp);
  * create two GDAKI QPs, main one and the one used for core direct operations.
  * The two QPs share the same UAR.
  *
+ * If qp_init_attr->rq_nwqe > 0, the main QP gets a receive queue for RDMA Write with Immediate,
+ * with the requirements: GDRCopy and enable_umem_cpu set to false. The companion QP never gets one.
+ *
  * @param [in] qp_init_attr
  * High-level QP init attributes.
  * @param [out] qpg
@@ -195,12 +210,16 @@ doca_error_t doca_gpu_verbs_destroy_qp_hl(struct doca_gpu_verbs_qp_hl *qp);
  * DOCA_SUCCESS - in case of success.
  * doca_error code - in case of failure:
  * - DOCA_ERROR_INVALID_VALUE - if an invalid input had been received.
+ * - DOCA_ERROR_NOT_SUPPORTED - if an RQ is requested without its requirements.
  */
 doca_error_t doca_gpu_verbs_create_qp_group_hl(struct doca_gpu_verbs_qp_init_attr_hl *qp_init_attr,
                                                struct doca_gpu_verbs_qp_group_hl **qpg);
 
 /**
  * Destroy an high-level GPUNetIO QP group.
+ *
+ * Destroy every service monitoring the group's main QP first. If a QP of the group is still
+ * monitored, nothing is destroyed and DOCA_ERROR_IN_USE is returned.
  *
  * @param [in] qp
  * GPUNetIO high-level QP group to destroy
@@ -209,6 +228,7 @@ doca_error_t doca_gpu_verbs_create_qp_group_hl(struct doca_gpu_verbs_qp_init_att
  * DOCA_SUCCESS - in case of success.
  * doca_error code - in case of failure:
  * - DOCA_ERROR_INVALID_VALUE - if an invalid input had been received.
+ * - DOCA_ERROR_IN_USE - if a QP of the group is monitored by a service.
  */
 doca_error_t doca_gpu_verbs_destroy_qp_group_hl(struct doca_gpu_verbs_qp_group_hl *qpg);
 
@@ -234,6 +254,46 @@ doca_error_t doca_gpu_verbs_qp_flat_list_create_hl(struct doca_gpu_verbs_qp_hl *
                                                    struct doca_gpu_dev_verbs_qp **qp_gpu);
 
 /**
+ * As doca_gpu_verbs_qp_flat_list_create_hl, with an explicit device-code version.
+ * See doca_gpu_verbs_get_qp_dev_ver.
+ *
+ * @param [in] qp_list
+ * GPUNetIO high-level QP array
+ * @param [in] num_elems
+ * Number of QP in the qp_list
+ * @param [in] device_code_version
+ * DOCA_GPUNETIO_DEVICE_CODE_VERSION the consumer's device code was compiled against.
+ * @param [out] qp_gpu
+ * Array of GPU QP structures, laid out as struct doca_gpu_dev_verbs_qp of that version.
+ * @param [out] qp_gpu_size
+ * Size in bytes of each GPU QP structure, which is the array stride. Can be NULL.
+ *
+ * @return
+ * DOCA_SUCCESS - in case of success.
+ * doca_error code - in case of failure:
+ * - DOCA_ERROR_INVALID_VALUE - if an invalid input had been received.
+ * - DOCA_ERROR_NOT_SUPPORTED - if device_code_version is outside the range this library
+ *   supports, or the QP is configured for a feature absent from that device code.
+ */
+doca_error_t doca_gpu_verbs_qp_flat_list_create_hl_ver(struct doca_gpu_verbs_qp_hl **qp_list,
+                                                       uint32_t num_elems,
+                                                       uint32_t device_code_version, void **qp_gpu,
+                                                       size_t *qp_gpu_size);
+
+static inline doca_error_t doca_priv_gpu_verbs_qp_flat_list_create_hl(
+    struct doca_gpu_verbs_qp_hl **qp_list, uint32_t num_elems,
+    struct doca_gpu_dev_verbs_qp **qp_gpu) {
+    void *out = NULL;
+    doca_error_t status = doca_gpu_verbs_qp_flat_list_create_hl_ver(
+        qp_list, num_elems, DOCA_GPUNETIO_DEVICE_CODE_VERSION, qp_gpu != NULL ? &out : NULL, NULL);
+    if (status == DOCA_SUCCESS) *qp_gpu = (struct doca_gpu_dev_verbs_qp *)out;
+    return status;
+}
+
+#define doca_gpu_verbs_qp_flat_list_create_hl(qp_list, num_elems, qp_gpu) \
+    doca_priv_gpu_verbs_qp_flat_list_create_hl(qp_list, num_elems, qp_gpu)
+
+/**
  * Destry a flat list of GPU QP.
  *
  * @param [in] qp_gpu
@@ -244,12 +304,17 @@ doca_error_t doca_gpu_verbs_qp_flat_list_create_hl(struct doca_gpu_verbs_qp_hl *
  * doca_error code - in case of failure:
  * - DOCA_ERROR_INVALID_VALUE - if an invalid input had been received.
  */
-doca_error_t doca_gpu_verbs_qp_flat_list_destroy_hl(struct doca_gpu_dev_verbs_qp *qp_gpu);
+doca_error_t doca_gpu_verbs_qp_flat_list_destroy_hl(void *qp_gpu);
 
 /**
  * Create a list of high-level GPUNetIO QPs backed by shared control-buffer slabs.
  * All QPs share four registered memory slabs (CQ ring, CQ DBR, SQ WQ, SQ DBR) to reduce
  * the number of umem registrations to O(1) instead of O(N).
+ *
+ * If qp_init_attr->rq_nwqe > 0, every QP also gets a receive queue of that size (rounded up to a
+ * power of two) for RDMA Write with Immediate, with a receive CQ in host memory. The receive CQs
+ * share two more host-memory slabs (rq_cq_umem, rq_cq_dbr_umem). The RQ requirements are:
+ * GDRCopy and enable_umem_cpu set to false.
  *
  * @param [in] qp_init_attr
  * High-level QP init attributes (gpu_dev, net_dev, ibpd, sq_nwqe, mreg_type must be set).
@@ -267,10 +332,17 @@ doca_error_t doca_gpu_verbs_create_qp_list_hl(struct doca_gpu_verbs_qp_init_attr
 /**
  * Destroy a QP list created by doca_gpu_verbs_create_qp_list_hl.
  *
+ * Destroy every service monitoring a QP of the list first. If any QP is still monitored, nothing
+ * is destroyed and DOCA_ERROR_IN_USE is returned.
+ *
  * @param [in] qp_list
  * QP list to destroy.
  *
- * @return DOCA_SUCCESS or a doca_error code.
+ * @return
+ * DOCA_SUCCESS - in case of success.
+ * doca_error code - in case of failure:
+ * - DOCA_ERROR_INVALID_VALUE - if an invalid input had been received.
+ * - DOCA_ERROR_IN_USE - if a QP of the list is monitored by a service.
  */
 doca_error_t doca_gpu_verbs_destroy_qp_list_hl(struct doca_gpu_verbs_qp_list_hl *qp_list);
 
@@ -278,6 +350,9 @@ doca_error_t doca_gpu_verbs_destroy_qp_list_hl(struct doca_gpu_verbs_qp_list_hl 
  * Create a list of high-level GPUNetIO QP groups (main+companion pairs) backed by shared slabs.
  * All QP groups share four registered memory slabs (CQ ring, CQ DBR, SQ WQ, SQ DBR) to reduce
  * the number of umem registrations to O(1) instead of O(N).
+ *
+ * If qp_init_attr->rq_nwqe > 0, the main QP of every group gets a receive queue for RDMA Write
+ * with Immediate. Companion QPs never get one.
  *
  * @param [in] qp_init_attr
  * High-level QP init attributes.
@@ -295,10 +370,17 @@ doca_error_t doca_gpu_verbs_create_qp_group_list_hl(
 /**
  * Destroy a QP group list created by doca_gpu_verbs_create_qp_group_list_hl.
  *
+ * Destroy every service monitoring a QP of the list first. If any QP is still monitored, nothing
+ * is destroyed and DOCA_ERROR_IN_USE is returned.
+ *
  * @param [in] qpg_list
  * QP group list to destroy.
  *
- * @return DOCA_SUCCESS or a doca_error code.
+ * @return
+ * DOCA_SUCCESS - in case of success.
+ * doca_error code - in case of failure:
+ * - DOCA_ERROR_INVALID_VALUE - if an invalid input had been received.
+ * - DOCA_ERROR_IN_USE - if a QP of the list is monitored by a service.
  */
 doca_error_t doca_gpu_verbs_destroy_qp_group_list_hl(
     struct doca_gpu_verbs_qp_group_list_hl *qpg_list);

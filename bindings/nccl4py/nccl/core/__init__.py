@@ -22,6 +22,9 @@ from nccl.core.team import *
 # Communicator and configuration
 from nccl.core.communicator import *
 
+# NCCL Socket Encryption specification
+from nccl.core.encryption import *
+
 # Resource management
 from nccl.core.resources import *
 
@@ -46,6 +49,7 @@ __all__ = [  # noqa: RUF022
     "NcclRedOp",
     "NcclGinType",
     "NcclGinConnectionType",
+    "NcclGinSpecialization",
     "NcclHostCftMode",
     "NcclNvlsHostMode",
     "NcclCftTeamMode",
@@ -56,6 +60,7 @@ __all__ = [  # noqa: RUF022
     "NcclDeviceSpec",
     "NcclStreamSpec",
     "NcclEventSpec",
+    "NcclEncryptionMode",
     # Exceptions
     "NcclInvalid",
     # Data type constants
@@ -99,6 +104,9 @@ __all__ = [  # noqa: RUF022
     "LLA2ARequirement",
     "NCCLDevCommRequirements",
     "Communicator",
+    # Encryption
+    "NCCLEncryptionConfig",
+    "set_encryption",
     # Team
     "NCCLTeam",
     # Resources

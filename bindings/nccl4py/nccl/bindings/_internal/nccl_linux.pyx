@@ -2,7 +2,7 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 #
-# This code was automatically generated with version 2.32.3. Do not modify it directly.
+# This code was automatically generated with version 2.33.1. Do not modify it directly.
 
 
 
@@ -69,14 +69,6 @@ from libc.stdint cimport uintptr_t
 
 from .utils import FunctionNotFoundError, NotSupportedError
 from cuda.pathfinder import load_nvidia_dynamic_lib
-
-cdef extern from "<dlfcn.h>" nogil:
-    ctypedef struct Dl_info:
-        const char* dli_fname
-        void* dli_fbase
-        const char* dli_sname
-        void* dli_saddr
-    int dladdr(const void*, Dl_info*)
 
 
 ###############################################################################
@@ -159,6 +151,7 @@ cdef void* __ncclParamDumpAll = NULL
 cdef void* __ncclCommQueryProperties = NULL
 cdef void* __ncclDevCommCreate = NULL
 cdef void* __ncclDevCommDestroy = NULL
+cdef void* __ncclCommGetRmaDevHandle = NULL
 cdef void* __ncclGetLsaMultimemDevicePointer = NULL
 cdef void* __ncclGetMultimemDevicePointer = NULL
 cdef void* __ncclGetLsaDevicePointer = NULL
@@ -709,6 +702,13 @@ cdef int _init_nccl() except -1 nogil:
                 handle = load_library()
             __ncclDevCommDestroy = _cyb_dlsym(handle, 'ncclDevCommDestroy')
 
+        global __ncclCommGetRmaDevHandle
+        __ncclCommGetRmaDevHandle = _cyb_dlsym(_cyb_RTLD_DEFAULT, 'ncclCommGetRmaDevHandle')
+        if __ncclCommGetRmaDevHandle == NULL:
+            if handle == NULL:
+                handle = load_library()
+            __ncclCommGetRmaDevHandle = _cyb_dlsym(handle, 'ncclCommGetRmaDevHandle')
+
         global __ncclGetLsaMultimemDevicePointer
         __ncclGetLsaMultimemDevicePointer = _cyb_dlsym(_cyb_RTLD_DEFAULT, 'ncclGetLsaMultimemDevicePointer')
         if __ncclGetLsaMultimemDevicePointer == NULL:
@@ -1077,6 +1077,9 @@ cpdef dict _inspect_function_pointers():
     global __ncclDevCommDestroy
     data["__ncclDevCommDestroy"] = <intptr_t>__ncclDevCommDestroy
 
+    global __ncclCommGetRmaDevHandle
+    data["__ncclCommGetRmaDevHandle"] = <intptr_t>__ncclCommGetRmaDevHandle
+
     global __ncclGetLsaMultimemDevicePointer
     data["__ncclGetLsaMultimemDevicePointer"] = <intptr_t>__ncclGetLsaMultimemDevicePointer
 
@@ -1146,34 +1149,6 @@ cpdef _inspect_function_pointer(str name):
 cdef void* load_library() except* with gil:
     cdef uintptr_t handle = load_nvidia_dynamic_lib("nccl")._handle_uint
     return <void*>handle
-
-
-cdef object __nccl_loaded_so_path = None
-
-
-cpdef object _inspect_loaded_library_path():
-    import os
-    # Path of the .so backing the loaded symbols, via dladdr() on a
-    # resolved entry point. None if it cannot be determined.
-    global __nccl_loaded_so_path
-    if __nccl_loaded_so_path is not None:
-        return __nccl_loaded_so_path
-
-    cdef dict ptrs = _inspect_function_pointers()
-    # Any resolved symbol maps to the same .so.
-    cdef intptr_t addr = 0
-    for value in ptrs.values():
-        if value:
-            addr = value
-            break
-
-    cdef Dl_info info
-    if addr == 0:
-        return None
-    if dladdr(<void*>addr, &info) == 0 or info.dli_fname == NULL:
-        return None
-    __nccl_loaded_so_path = os.fsdecode(<bytes>info.dli_fname)
-    return __nccl_loaded_so_path
 
 
 ###############################################################################
@@ -1929,6 +1904,16 @@ cdef ncclResult_t _ncclDevCommDestroy(ncclComm_t comm, const ncclDevComm_t* devC
             raise FunctionNotFoundError("function ncclDevCommDestroy is not found")
     return (<ncclResult_t (*)(ncclComm_t, const ncclDevComm_t*) noexcept nogil>__ncclDevCommDestroy)(
         comm, devComm)
+
+
+cdef ncclResult_t _ncclCommGetRmaDevHandle(ncclComm_t comm, ncclRmaDevHandle_t* outHandle) except?_NCCLRESULT_T_INTERNAL_LOADING_ERROR nogil:
+    global __ncclCommGetRmaDevHandle
+    _check_or_init_nccl()
+    if __ncclCommGetRmaDevHandle == NULL:
+        with gil:
+            raise FunctionNotFoundError("function ncclCommGetRmaDevHandle is not found")
+    return (<ncclResult_t (*)(ncclComm_t, ncclRmaDevHandle_t*) noexcept nogil>__ncclCommGetRmaDevHandle)(
+        comm, outHandle)
 
 
 cdef ncclResult_t _ncclGetLsaMultimemDevicePointer(ncclWindow_t window, size_t offset, void** outPtr) except?_NCCLRESULT_T_INTERNAL_LOADING_ERROR nogil:

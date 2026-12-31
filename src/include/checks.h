@@ -49,7 +49,7 @@ static inline cudaError_t cuda_clear(cudaError_t err) {
 }
 
 // Check if cudaSuccess & clear CUDA error
-#define CUDASUCCESS(cmd) cuda_clear(cmd) == cudaSuccess
+#define CUDASUCCESS(cmd) (cuda_clear(cmd) == cudaSuccess)
 // Clear CUDA error, return CUDA return code
 #define CUDACLEARERROR(cmd) cuda_clear(cmd)
 
@@ -153,6 +153,14 @@ static inline cudaError_t cuda_clear(cudaError_t err) {
       if (ncclDebugNoWarn == 0) INFO_LOC(NCCL_ALL, "-> %d", RES); \
       return RES; \
     } \
+  } while (0)
+
+// Check the call and update a successful or in-progress result, preserving an existing error.
+#define NCCLCHECKUPDATE(call, result) \
+  do { \
+    ncclResult_t updateResult = (call); \
+    NCCLCHECK(updateResult); \
+    if ((result) == ncclSuccess || (result) == ncclInProgress) (result) = updateResult; \
   } while (0)
 
 #define NCCLCHECKGOTO(call, RES, label) \

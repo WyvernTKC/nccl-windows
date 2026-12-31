@@ -22,6 +22,7 @@ void ncclGroupCommPreconnect(struct ncclComm* comm);
 ncclResult_t ncclGroupCommLeave(struct ncclComm* comm);
 ncclResult_t ncclGroupJobAbort(struct ncclGroupJob* groupJob);
 ncclResult_t ncclGroupJobComplete(struct ncclGroupJob* groupJob);
+int64_t ncclParamSingleProcMemRegEnable();
 
 typedef ncclResult_t (*ncclInitFunc_t)(ncclComm_t* newcomm, int ndev, ncclUniqueId commId, int myrank, int cudaDev);
 
@@ -36,6 +37,7 @@ struct ncclGroupJob {
   int groupRefCount;
   bool nonBlockingInit;
   bool joined;
+  bool hasLegacyColl;
   struct ncclComm* groupCommHead[ncclGroupTaskTypeNum];
   struct ncclComm* groupCommPreconnectHead;
   ncclResult_t groupError;
@@ -79,6 +81,9 @@ inline ncclResult_t ncclGroupErrCheck(ncclResult_t ret) {
 // Add comm to this thread's group
 inline void ncclGroupCommJoin(struct ncclComm* comm, int type) {
   if (comm->groupNext[type] == reinterpret_cast<struct ncclComm*>(NCCL_COMM_GROUP_INVALID)) {
+    bool taskCommFirstJoin =
+      comm->groupNext[ncclGroupTaskTypeCollective] == reinterpret_cast<struct ncclComm*>(NCCL_COMM_GROUP_INVALID) &&
+      comm->groupNext[ncclGroupTaskTypeRawTask] == reinterpret_cast<struct ncclComm*>(NCCL_COMM_GROUP_INVALID);
     // Insert comm into ncclGroupCommHead adjacent to sibling comms. This preserves
     // the users program order yet insures siblings occur consecutively. This
     // is required by doLaunches() in "group.cc".
@@ -94,7 +99,7 @@ inline void ncclGroupCommJoin(struct ncclComm* comm, int type) {
     *pp = comm;
     // Comms gets a new memory stack scope upon joining. Each task batched for
     // this comm is allocated there.
-    if (type == ncclGroupTaskTypeCollective || type == ncclGroupTaskTypeRawTask) {
+    if ((type == ncclGroupTaskTypeCollective || type == ncclGroupTaskTypeRawTask) && taskCommFirstJoin) {
       // Initialize planner
       ncclMemoryStackPush(&comm->memScoped);
       ncclKernelPlanner::Peer* tmp = comm->planner.peers;
@@ -126,7 +131,14 @@ inline void ncclGroupCommPreconnect(struct ncclComm* comm) {
 // Comm has left group
 inline ncclResult_t ncclGroupCommLeave(struct ncclComm* comm, int type) {
   comm->groupNext[type] = reinterpret_cast<struct ncclComm*>(NCCL_COMM_GROUP_INVALID);
-  if (type == ncclGroupTaskTypeCollective || type == ncclGroupTaskTypeRawTask) ncclMemoryStackPop(&comm->memScoped);
+  // The scoped stack is shared by collective and raw-task joins. Pop it only
+  // after the last of those two leaves.
+  bool taskCommLastLeave =
+    comm->groupNext[ncclGroupTaskTypeCollective] == reinterpret_cast<struct ncclComm*>(NCCL_COMM_GROUP_INVALID) &&
+    comm->groupNext[ncclGroupTaskTypeRawTask] == reinterpret_cast<struct ncclComm*>(NCCL_COMM_GROUP_INVALID);
+  if ((type == ncclGroupTaskTypeCollective || type == ncclGroupTaskTypeRawTask) && taskCommLastLeave) {
+    ncclMemoryStackPop(&comm->memScoped);
+  }
   return ncclSuccess;
 }
 

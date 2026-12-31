@@ -9,6 +9,7 @@
 
 #include "gin/gin_host.h"
 #include "gin.h"
+#include "utils.h"
 
 const int NCCL_GIN_IB_ALLGATHER_TAG = 0xa0;
 const int NCCL_GIN_IB_ALLTOALL_TAG = 0xa1;
@@ -45,7 +46,8 @@ static ncclResult_t ncclGinIbGdrGpuSupport(bool gdaki) {
 
 NCCL_PARAM(GinType, "GIN_TYPE", -1);
 NCCL_PARAM(GinIbTc, "GIN_IB_TC", -1);
-extern int64_t ncclParamIbTc();
+NCCL_PARAM(GinIbOooAll, "GIN_IB_OOO_OPT", -1);
+USE_NCCL_PARAM(ncclParamIbTc, int32_t);
 
 static std::mutex ncclGinIbGdakiLockMutex;
 static int ncclGinIbGdakiNDevs = -1;
@@ -108,8 +110,12 @@ ncclResult_t ncclGinIbInitType(void** ctx, uint64_t commId, ncclDebugLogger_t lo
 }
 
 ncclResult_t ncclGinIbFinalize(void* ctx) {
-  if (ctx) free(ctx);
+  free(ctx);
   return ncclIbFinalizeDevices();
+}
+
+static inline bool ncclGinIbAborted(volatile uint32_t* abortFlag) {
+  return abortFlag && COMPILER_ATOMIC_LOAD(abortFlag, std::memory_order_acquire) != 0;
 }
 
 static ncclResult_t ncclGinIbAllGather(struct ncclGinIbCollComm* cComm, void* srcBuf, void* recvBuf, size_t len) {
@@ -120,6 +126,7 @@ static ncclResult_t ncclGinIbAllGather(struct ncclGinIbCollComm* cComm, void* sr
   int speer;
   int rpeer;
   int step = 0;
+  bool aborted = false;
   void* rbuf;
   int tag;
 
@@ -161,12 +168,20 @@ static ncclResult_t ncclGinIbAllGather(struct ncclGinIbCollComm* cComm, void* sr
           srequest = NULL;
         }
       }
+      if (ncclGinIbAborted(cComm->abortFlag)) {
+        aborted = true;
+        status = ncclInternalError;
+        goto out;
+      }
     }
     speer = rpeer;
   }
 
 out:
-  if (status != ncclSuccess) {
+  if (aborted) {
+    INFO(NCCL_NET, "NET/IB/GIN: allgather aborted on rank %d/%d at step %d/%d", cComm->rank, cComm->nranks, step,
+         cComm->nranks - 1);
+  } else if (status != ncclSuccess) {
     WARN("NET/IB/GIN: allgather failed (res=%d) on rank %d/%d at step %d/%d", status, cComm->rank, cComm->nranks, step,
          cComm->nranks - 1);
   }
@@ -191,7 +206,7 @@ static ncclResult_t ncclGinIbAllToAll(struct ncclGinIbCollComm* cComm, void* src
   }
 
 out:
-  if (tmp_buf) free(tmp_buf);
+  free(tmp_buf);
 
   return status;
 }
@@ -205,7 +220,8 @@ ncclResult_t ncclGinIbP2PBarrier(struct ncclGinIbCollComm* cComm) {
   return ncclSuccess;
 }
 
-ncclResult_t ncclGinIbConnect(void* ctx, void* handles[], int nranks, int rank, void* listenComm, void** collComm) {
+ncclResult_t ncclGinIbConnect(void* ctx, void* handles[], int nranks, int rank, void* listenComm, void** collComm,
+                              volatile uint32_t* abortFlag) {
   struct ncclIbListenComm* lComm = (struct ncclIbListenComm*)listenComm;
   struct ncclGinIbCollComm* cCommArray = nullptr;
   ncclResult_t ret = ncclSuccess;
@@ -218,18 +234,28 @@ ncclResult_t ncclGinIbConnect(void* ctx, void* handles[], int nranks, int rank, 
   cComm->ctx = ctx;
   cComm->nranks = nranks;
   cComm->rank = rank;
+  cComm->abortFlag = abortFlag;
 
   next = (cComm->rank + 1) % nranks;
+  bool sendDone;
+  sendDone = false;
   do {
-    if (cComm->sendComm == NULL) {
-      NCCLCHECKGOTO(ncclIbConnectImpl(ctx, lComm->dev, handles[next], &cComm->sendComm, NULL, /*nQpsPerDev*/ 1,
-                                      ncclParamGinIbTc() != -1 ? ncclParamGinIbTc() : ncclParamIbTc()),
-                    ret, fail);
+    if (!sendDone) {
+      // cComm->sendComm is set while the connect is in progress
+      ret = ncclIbConnectImpl(ctx, lComm->dev, handles[next], &cComm->sendComm, NULL, /*nQpsPerDev*/ 1,
+                              ncclParamGinIbTc() != NCCL_PARAM_VAL_AUTO ? ncclParamGinIbTc() : ncclParamIbTc());
+      if (ret != ncclSuccess && ret != ncclInProgress) goto fail;
+      sendDone = (ret == ncclSuccess);
     }
     if (cComm->recvComm == NULL) {
       NCCLCHECKGOTO(ncclIbAcceptImpl(lComm, &cComm->recvComm, NULL, /*nQpsPerDev*/ 1), ret, fail);
     }
-  } while (cComm->sendComm == NULL || cComm->recvComm == NULL);
+    if (ncclGinIbAborted(abortFlag)) {
+      INFO(NCCL_NET, "NET/IB/GIN: connect aborted on rank %d/%d", rank, nranks);
+      ret = ncclInternalError;
+      goto fail;
+    }
+  } while (!sendDone || cComm->recvComm == NULL);
 
   cComm->getProperties = (ncclResult_t (*)(int dev, void* props))ncclIbGetProperties;
   cComm->allGather = ncclGinIbAllGather;
@@ -286,6 +312,7 @@ ncclResult_t ncclGinIbGdakiDevices(int* ndev) {
 ncclResult_t ncclGinIbGdakiGetGinProperties(ncclGinProperties_t* ginProps) {
   ginProps->supportsStrongSignals = true;
   ginProps->supportsVASignals = true;
+  ginProps->barrierOptions = NCCL_GIN_BARRIER_DEFAULT;
   return ncclSuccess;
 }
 
@@ -308,15 +335,88 @@ ncclResult_t ncclGinIbGdakiListen(void* ctx, int dev, void* opaqueHandle, void**
   return ncclNetIb.listen(ctx, ncclGinIbGdakiDevIndexes[dev], opaqueHandle, listenComm);
 }
 
-ncclResult_t ncclGinIbGdakiConnect(void* ctx, void* handles[], int nranks, int rank, void* listenComm,
-                                   void** collComm) {
-  // Check the current GPU supports GDR
-  NCCLCHECK(ncclGinIbGdrGpuSupport(/*gdaki*/ true));
+static ncclResult_t ncclGinIbGdakiValidateDeviceSupport(struct ncclGinIbCollComm* cComm) {
+  ncclResult_t status = ncclSuccess;
+  struct {
+    int gdakiSupported;
+    int ddpSupported;
+    int64_t ddpMode;
+    int writeImmSupported;
+  } localSupported = {1, 1, ncclParamGinIbOooAll(), 1};
+  decltype(localSupported)* rankSupported = nullptr;
+  int allSupported = 1;
+  int ddpAllSupported = 1;
+  int writeImmAllSupported = 1;
+  int ddpMode = -1; // -2: invalid/conflicting, -1: auto, 0: off, 1: on.
 
-  NCCLCHECK(ncclGinIbConnect(ctx, handles, nranks, rank, listenComm, collComm));
+  if (ncclGinIbGdrGpuSupport(true) != ncclSuccess) localSupported.gdakiSupported = 0;
+  if (ncclGinGdakiCheckDeviceSupport(cComm) != ncclSuccess) localSupported.gdakiSupported = 0;
+  if (ncclGinGdakiDdpCheckDeviceSupport(cComm) != ncclSuccess) localSupported.ddpSupported = 0;
+  if (ncclGinGdakiWriteImmCheckSupport() != ncclSuccess) localSupported.writeImmSupported = 0;
+
+  NCCLCHECKGOTO(ncclIbMalloc((void**)&rankSupported, cComm->nranks * sizeof(*rankSupported)), status, out);
+  NCCLCHECKGOTO(cComm->allGather(cComm, &localSupported, rankSupported, sizeof(localSupported)), status, out);
+
+  for (int r = 0; r < cComm->nranks; r++) {
+    allSupported &= rankSupported[r].gdakiSupported;
+
+    // DDP can be enabled only if every rank reports support.
+    ddpAllSupported &= rankSupported[r].ddpSupported;
+    // A sender may use Write with Immediate only if every receiver can deliver it.
+    writeImmAllSupported &= rankSupported[r].writeImmSupported;
+
+    // Reduce DDP mode across ranks:
+    //   Auto (-1) adopts any valid setting; off/on accepts only auto or the same setting.
+    //   Invalid or conflicting settings transition to error (-2), which remains unchanged.
+    switch (ddpMode) {
+    case 1:
+    case 0:
+      ddpMode = (rankSupported[r].ddpMode != -1 && rankSupported[r].ddpMode != ddpMode) ? -2 : ddpMode;
+      break;
+    case -1:
+      ddpMode = (rankSupported[r].ddpMode >= -1 && rankSupported[r].ddpMode <= 1) ? rankSupported[r].ddpMode : -2;
+      break;
+    case -2:
+      break;
+    }
+  }
+
+  if (!allSupported) {
+    cComm->gdakiUnsupported = true;
+    goto out;
+  }
+  cComm->writeImmSupported = writeImmAllSupported;
+
+  if (ddpMode == -2) {
+    WARN("[%d] GIN/GDAKI: NCCL_GIN_IB_OOO_OPT must be -1, 0 or 1; 0 and 1 cannot coexist across ranks", cComm->rank);
+    status = ncclInvalidArgument;
+  } else if (ddpMode == 1 && !ddpAllSupported) {
+    WARN("[%d] GIN/GDAKI: NCCL_GIN_IB_OOO_OPT=1 requires DDP support on every rank", cComm->rank);
+    status = ncclInvalidUsage;
+  } else if (ddpMode == -1 && !ddpAllSupported) {
+    cComm->ddpEnabled = false;
+  } else if (ddpMode != 0 && ddpAllSupported) {
+    cComm->ddpEnabled = true;
+  }
+
+  if (status == ncclSuccess) {
+    INFO(NCCL_NET, "[%d] GIN/GDAKI: DDP %s, using %s ordering (device %s, mode %d, all ranks supported %d)",
+         cComm->rank, cComm->ddpEnabled ? "enabled" : "disabled", cComm->ddpEnabled ? "OOO_ALL" : "IBTA",
+         ncclIbDevs[cComm->dev].devName, ddpMode, ddpAllSupported);
+  }
+
+out:
+  if (rankSupported) free(rankSupported);
+  return status;
+}
+
+ncclResult_t ncclGinIbGdakiConnect(void* ctx, void* handles[], int nranks, int rank, void* listenComm, void** collComm,
+                                   volatile uint32_t* abortFlag) {
+  NCCLCHECK(ncclGinIbConnect(ctx, handles, nranks, rank, listenComm, collComm, abortFlag));
 
   struct ncclGinIbCollComm* cComm = (struct ncclGinIbCollComm*)*collComm;
   cComm->getProperties = (ncclResult_t (*)(int dev, void* props))ncclGinIbGdakiGetProperties;
+  NCCLCHECK(ncclGinIbGdakiValidateDeviceSupport(cComm));
   return ncclSuccess;
 }
 
@@ -324,8 +424,10 @@ ncclResult_t ncclGinIbGdakiCreateContext(void* collComm, ncclGinConfig_t* config
                                          ncclNetDeviceHandle_t** devHandle) {
   struct ncclGinIbCollComm* cComm = (struct ncclGinIbCollComm*)collComm;
 
-  if (ncclParamGinIbTc() != -1) config->trafficClass = ncclParamGinIbTc();
-  else if (ncclParamIbTc() != -1) config->trafficClass = ncclParamIbTc();
+  if (cComm->gdakiUnsupported) return ncclInvalidUsage;
+
+  if (ncclParamGinIbTc() != NCCL_PARAM_VAL_AUTO) config->trafficClass = ncclParamGinIbTc();
+  else if (ncclParamIbTc() != NCCL_PARAM_VAL_AUTO) config->trafficClass = ncclParamIbTc();
 
   NCCLCHECK(ncclGinGdakiCreateContext(cComm, config, ginCtx, devHandle));
 
@@ -377,6 +479,11 @@ struct ncclRmaIbProxyMrHandle {
   uint32_t* rkeys;
 };
 
+struct ncclRmaIbProxyMrExch {
+  uintptr_t base_va;
+  uint32_t rkey;
+};
+
 ncclResult_t ncclRmaIbProxyInit(void** ctx, uint64_t commId, ncclDebugLogger_t logFunction) {
   return ncclGinIbInitType(ctx, commId, logFunction, NCCL_GIN_TYPE_PROXY);
 }
@@ -393,13 +500,13 @@ ncclResult_t ncclRmaIbProxyGetProperties(int dev, ncclNetProperties_t* props) {
   return ncclSuccess;
 }
 
-ncclResult_t ncclRmaIbProxyConnect(void* ctx, void* handles[], int nranks, int rank, void* listenComm,
-                                   void** collComm) {
+ncclResult_t ncclRmaIbProxyConnect(void* ctx, void* handles[], int nranks, int rank, void* listenComm, void** collComm,
+                                   volatile uint32_t* abortFlag) {
   // Check the current GPU supports GDR
   NCCLCHECK(ncclGinIbGdrGpuSupport(/*gdaki*/ false));
 
   // Connect.
-  NCCLCHECK(ncclGinIbConnect(ctx, handles, nranks, rank, listenComm, collComm));
+  NCCLCHECK(ncclGinIbConnect(ctx, handles, nranks, rank, listenComm, collComm, abortFlag));
 
   return ncclSuccess;
 }
@@ -472,18 +579,112 @@ static ncclResult_t ncclRmaIbProxyCommitWrs(struct ncclRmaIbProxyCtx* ctx, int n
   return ncclSuccess;
 }
 
+ncclResult_t ncclRmaIbProxyDestroyContext(void* rmaCtx);
+
+static bool ncclRmaIbProxyPeerWanted(ncclRmaConfig_t* config, int rank, int peer) {
+  return peer == rank || (config->peerArrayCount > 0 &&
+                          bsearch(&peer, config->peerArray, config->peerArrayCount, sizeof(int), compareInts));
+}
+
+static ncclResult_t ncclRmaIbProxyConnectPeers(struct ncclGinIbCollComm* cComm, ncclRmaConfig_t* config, void* lComm,
+                                               char* handles, struct ncclRmaIbProxyCtx* rmaProxyCtx) {
+  ncclResult_t ret = ncclSuccess;
+  static const int MAX_ACTIVE_CONNECTS = 64;
+  const int nranks = cComm->nranks, nCtx = config->nContexts;
+  const int trafficClass = ncclParamGinIbTc() != NCCL_PARAM_VAL_AUTO ? ncclParamGinIbTc() : ncclParamIbTc();
+  int nActive = 0;
+  int next = 0;
+  int nConns = 0;
+  int nConnDone = 0;
+  int nAcceptDone = 0;
+  struct {
+    int peer, ctx;
+    char handle[NCCL_NET_HANDLE_MAXSIZE];
+  } active[MAX_ACTIVE_CONNECTS];
+
+  // Calculate the number of expected connections
+  for (int p = 0; p < nranks; p++) {
+    if (ncclRmaIbProxyPeerWanted(config, cComm->rank, p)) {
+      nConns += nCtx;
+    }
+  }
+
+  while (nConnDone < nConns || nAcceptDone < nConns) {
+    // Start connects (staggered over targets) while there is room in the window.
+    while (nActive < MAX_ACTIVE_CONNECTS && next < nranks * nCtx) {
+      int ctx = next / nranks;
+      int peer = (cComm->rank + next % nranks) % nranks;
+      next++;
+
+      if (!ncclRmaIbProxyPeerWanted(config, cComm->rank, peer)) {
+        continue;
+      }
+
+      active[nActive].peer = peer;
+      active[nActive].ctx = ctx;
+      memcpy(active[nActive].handle, handles + NCCL_NET_HANDLE_MAXSIZE * peer, NCCL_NET_HANDLE_MAXSIZE);
+      nActive++;
+    }
+
+    for (int a = 0; a < nActive;) {
+      void** sendComm = &rmaProxyCtx[active[a].ctx].fullSendComm[active[a].peer];
+      // *sendComm is set while the connect is in progress; ncclSuccess means it completed.
+      ncclResult_t connRet = ncclIbConnectImpl(cComm->ctx, cComm->dev, active[a].handle, sendComm, NULL,
+                                               /*nQpsPerDev*/ 1, trafficClass, cComm->rank * nCtx + active[a].ctx);
+      if (connRet != ncclSuccess && connRet != ncclInProgress) {
+        ret = connRet;
+        goto fail;
+      }
+      if (connRet == ncclSuccess) {
+        active[a] = active[--nActive];
+        nConnDone++;
+      } else {
+        a++;
+      }
+    }
+
+    if (nAcceptDone < nConns) {
+      void* recvComm = NULL;
+      NCCLCHECKGOTO(ncclIbAcceptImpl(lComm, &recvComm, NULL, /*nQpsPerDev*/ 1), ret, fail);
+      if (recvComm != NULL) {
+        uint32_t tag = (uint32_t)((struct ncclIbRecvComm*)recvComm)->base.remTag;
+        uint32_t srcRank = tag / nCtx;
+        uint32_t ctx_idx = tag % nCtx;
+        if (srcRank >= (uint32_t)nranks || !ncclRmaIbProxyPeerWanted(config, cComm->rank, srcRank) ||
+            rmaProxyCtx[ctx_idx].fullRecvComm[srcRank]) {
+          WARN("NET/IB/GIN: rank %d accepted an unexpected proxy connection (tag %u)", cComm->rank, tag);
+          ncclNetIb.closeRecv(recvComm);
+          ret = ncclInternalError;
+          goto fail;
+        }
+        rmaProxyCtx[ctx_idx].fullRecvComm[srcRank] = recvComm;
+        nAcceptDone++;
+      }
+    }
+
+    if (ncclGinIbAborted(cComm->abortFlag)) {
+      INFO(NCCL_NET, "NET/IB/GIN: proxy context connect aborted on rank %d/%d", cComm->rank, nranks);
+      ret = ncclInternalError;
+      goto fail;
+    }
+  }
+
+  return ncclGinIbP2PBarrier(cComm);
+
+fail:
+  for (int a = 0; a < nActive; a++) {
+    void** sendComm = &rmaProxyCtx[active[a].ctx].fullSendComm[active[a].peer];
+    ncclIbConnectAbort(*sendComm);
+    *sendComm = NULL;
+  }
+  return ret;
+}
+
 ncclResult_t ncclRmaIbProxyCreateContext(void* collComm, ncclRmaConfig_t* config, void** rmaCtx) {
   ncclResult_t ret = ncclSuccess;
   struct ncclGinIbCollComm* cComm = (struct ncclGinIbCollComm*)collComm;
   // Make sure all QP we create use the provided traffic class.
   ncclIbSetTrafficClass(cComm->ctx, config->trafficClass);
-
-  if (config->rankStride <= 0 || (cComm->nranks % config->rankStride) != 0) {
-    WARN(
-      "Rma Proxy create context: invalid rank stride %d, must be >= 0 and nranks (%d) must be a multiple of the stride",
-      config->rankStride, cComm->nranks);
-    return ncclInternalError;
-  }
 
   int nranks;
   struct ncclRmaIbProxyCtx* rmaProxyCtx = NULL;
@@ -518,29 +719,13 @@ ncclResult_t ncclRmaIbProxyCreateContext(void* collComm, ncclRmaConfig_t* config
     NCCLCHECKGOTO(ncclIbMalloc((void**)&gc->fullRecvComm, sizeof(void*) * nranks), ret, end);
     gc->rank = cComm->rank;
     gc->wrBatchsize = (int)wrBatchsize;
-
-    for (int i = 0; i < nranks; i += config->rankStride) {
-      int connectPeer = (cComm->rank + i) % nranks;
-      int acceptPeer = (cComm->rank - i + nranks) % nranks;
-      do {
-        if (gc->fullSendComm[connectPeer] == NULL) {
-          NCCLCHECKGOTO(ncclIbConnectImpl(cComm->ctx, cComm->dev, handles + NCCL_NET_HANDLE_MAXSIZE * connectPeer,
-                                          &gc->fullSendComm[connectPeer], NULL, /*nQpsPerDev*/ 1,
-                                          ncclParamGinIbTc() != -1 ? ncclParamGinIbTc() : ncclParamIbTc()),
-                        ret, end);
-        }
-        if (gc->fullRecvComm[acceptPeer] == NULL) {
-          NCCLCHECKGOTO(ncclIbAcceptImpl(lComm, &gc->fullRecvComm[acceptPeer], NULL, /*nQpsPerDev*/ 1), ret, end);
-        }
-      } while ((gc->fullSendComm[connectPeer] == NULL) || (gc->fullRecvComm[acceptPeer] == NULL));
-      NCCLCHECKGOTO(ncclGinIbP2PBarrier(cComm), ret, end);
-    }
   }
+  NCCLCHECKGOTO(ncclRmaIbProxyConnectPeers(cComm, config, lComm, handles, rmaProxyCtx), ret, end);
 
 end:
   free(handles);
   if (lComm) ncclNetIb.closeListen(lComm);
-  if (ret != ncclSuccess) free(rmaProxyCtx);
+  if (ret != ncclSuccess) ncclRmaIbProxyDestroyContext(rmaProxyCtx);
   else *rmaCtx = rmaProxyCtx;
   return ret;
 }
@@ -567,6 +752,7 @@ ncclResult_t ncclRmaIbProxyDestroyContext(void* rmaCtx) {
       gc[c].fullSendComm = NULL;
     }
   }
+  free(gc);
   return ncclSuccess;
 }
 
@@ -575,6 +761,7 @@ ncclResult_t ncclRmaIbProxyRegMrSymDmaBuf(void* collComm, void* data, size_t siz
   ncclResult_t ret = ncclSuccess;
   struct ncclGinIbCollComm* cComm = (struct ncclGinIbCollComm*)collComm;
   struct ncclRmaIbProxyMrHandle* rmaMrHandle = NULL;
+  struct ncclRmaIbProxyMrExch local, *all = NULL;
   NCCLCHECKGOTO(ncclCalloc(&rmaMrHandle, 1), ret, fail);
 
   NCCLCHECKGOTONOWARN(ncclIbRegMrDmaBufInternal(cComm->recvComm, data, size, type, offset, fd, mr_flags,
@@ -584,14 +771,23 @@ ncclResult_t ncclRmaIbProxyRegMrSymDmaBuf(void* collComm, void* data, size_t siz
   NCCLCHECKGOTO(ncclCalloc(&rmaMrHandle->base_vas, cComm->nranks), ret, fail);
   NCCLCHECKGOTO(ncclCalloc(&rmaMrHandle->rkeys, cComm->nranks), ret, fail);
 
-  NCCLCHECKGOTO(cComm->allGather(cComm, &data, rmaMrHandle->base_vas, sizeof(uintptr_t)), ret, fail);
-  NCCLCHECKGOTO(cComm->allGather(cComm, &rmaMrHandle->mrHandle->mrs[0]->rkey, rmaMrHandle->rkeys, sizeof(uint32_t)),
-                ret, fail);
+  // Exchange the base address and the rkey with a single AllGather.
+  memset(&local, 0, sizeof(local));
+  local.base_va = (uintptr_t)data;
+  local.rkey = rmaMrHandle->mrHandle->mrs[0]->rkey;
+  NCCLCHECKGOTO(ncclIbMalloc((void**)&all, cComm->nranks * sizeof(local)), ret, fail);
+  NCCLCHECKGOTO(cComm->allGather(cComm, &local, all, sizeof(local)), ret, fail);
+  for (int r = 0; r < cComm->nranks; r++) {
+    rmaMrHandle->base_vas[r] = all[r].base_va;
+    rmaMrHandle->rkeys[r] = all[r].rkey;
+  }
+  free(all);
 
   *mhandle = rmaMrHandle;
 
   return ncclSuccess;
 fail:
+  free(all);
   if (rmaMrHandle) {
     if (rmaMrHandle->mrHandle) ncclNetIb.deregMr(cComm->recvComm, rmaMrHandle->mrHandle);
     free(rmaMrHandle->base_vas);

@@ -13,9 +13,12 @@
 #include "allocator.h"
 #include "bitops.h"
 #include "utils.h"
+#include "multicast.h"
 
 ////////////////////////////////////////////////////////////////////////////////
 // ncclDevr[_]: runtime implements for symmetric API.
+
+constexpr size_t ncclCftCountedMaxSize = size_t(256ULL << 30);
 
 struct ncclDevrMemory;
 
@@ -58,6 +61,7 @@ struct ncclDevrCommCreateTask {
   struct ncclDevCommRequirements* reqs;
   struct ncclDevComm* outDevComm;
   uint32_t deviceCodeVersion;
+  bool isInternal;
 };
 
 struct ncclDevrStateCftUc {
@@ -65,12 +69,19 @@ struct ncclDevrStateCftUc {
 };
 
 struct ncclDevrState {
-  // Like localRank/localRanks except "lsa" ranks must be consecutive in the world
-  // and all lsa subsets have the same number of ranks. If any condition is
+  // A complete set of LSA ranks (with pointer access via CUDA P2P), in ascending communicator-rank order.
+  // This is the local node normally, the MNNVL clique when MNNVL is active, and the full NVLink fabric domain when
+  // cross-clique P2P is enabled.
+  int lsaDomainSelf;
+  int lsaDomainSize;
+  int* lsaDomainRankList;
+
+  // Like lsaDomainSelf/lsaDomainSize except the team ranks must be consecutive in the world
+  // and all the lsa teams within a communicator have the same number of ranks. If any condition is
   // false then the lsa team is just the singleton of self.
-  int lsaSelf;
-  int lsaSize;
-  int* lsaRankList;
+  int lsaTeamSelf;
+  int lsaTeamSize;
+  int* lsaTeamRankList; // Part of lsaDomainRankList -- watch out when free()ing!
   int nLsaTeams;
 
   int cftSelf;
@@ -78,6 +89,8 @@ struct ncclDevrState {
   int cftMcSelf;
   int cftMcSize;
   struct ncclDevrStateCftUc le[2]; // 0: UC LE ID base, 1: Counted UC LE ID base (rank_i le = base + i)
+
+  int* lsaPeerDelta4GDev;
 
   size_t granularity; // cuMemGetAllocationGranularity
   bool ginEnabled;
@@ -88,14 +101,22 @@ struct ncclDevrState {
   int winSortedCapacity, winSortedCount;
   struct ncclDevrTeam* teamHead;
   size_t bigSize; // size of our big logical space (128GB?)
+  // bigSize slice of the NVLS transport's MC group, for a multimem team over exactly the comm's
+  // local ranks. Empty on a comm that reuses a parent's NVLS resources instead of building the group.
+  struct ncclMcPartition nvlsMcPartition;
   struct ncclSpace bigSpace; // allocates our big VA space.
-  void* lsaFlatBase; // base ptr for all lsa ranks big VA's concatenated together: size = lsaRanks*bigSize
+  void* lsaFlatBase; // base ptr for all LSA-domain ranks' big VAs: size = lsaDomainSize*bigSize
   struct ncclShadowPool shadows;
   struct ncclDevCommWindowTable* windowTable;
 
   struct ncclIntruQueue<struct ncclDevrRegTask, &ncclDevrRegTask::next> regTaskQueue;
   struct ncclIntruQueue<struct ncclDevrCommCreateTask, &ncclDevrCommCreateTask::next> commCreateTaskQueue;
+
+  struct ncclDevErrorQueue* errorQueue; // mapped host memory
+  struct ncclDevAsyncError* asyncError; // device memory
 };
+
+struct ncclGinBackendState;
 
 struct ncclDevCommCompat {
   int minVersion, maxVersion;
@@ -103,10 +124,47 @@ struct ncclDevCommCompat {
   ncclResult_t (*devCommRequirementsFilter)(ncclComm_t comm, ncclDevCommRequirements_t* reqs);
   ncclResult_t (*devCommCopyNewToOld)(ncclComm_t comm, void* oldDevComm, struct ncclDevComm const* newDevComm);
   ncclResult_t (*devCommCopyOldToNew)(ncclComm_t comm, struct ncclDevComm* newDevComm, void const* oldDevComm);
+  ncclResult_t (*ginSignalsPerBarrier)(ncclComm_t comm, struct ncclGinBackendState const* backend, int nRanks,
+                                       int* outSlots);
 };
+
+// ginSignalsPerBarrier implementations. Device code before 2.32.4 strides by the team size; from 2.32.4 on it
+// strides by ncclGinBarrierSlots() of the selected backend's barrier preference.
+ncclResult_t ncclDevCommGinSignalsPerBarrier_v22902(ncclComm_t comm, struct ncclGinBackendState const* backend,
+                                                    int nRanks, int* outSlots);
+ncclResult_t ncclDevCommGinSignalsPerBarrier_v23204(ncclComm_t comm, struct ncclGinBackendState const* backend,
+                                                    int nRanks, int* outSlots);
+
+// Consumes and prints the next error reported by device code through ncclDeviceAsyncError into `deviceError`, and sets
+// `fromQueue`. When the queue is empty, `deviceError` is ncclInvalidUsage if an entry was consumed before, otherwise
+// ncclSuccess.
+ncclResult_t ncclDevrPollDeviceError(struct ncclComm* comm, ncclResult_t* deviceError, bool* fromQueue);
+// ncclInvalidUsage once a device error has been consumed by ncclDevrPollDeviceError.
+ncclResult_t ncclDevrReportedDeviceError(struct ncclComm* comm);
+// Frees the device error queue. Called after ncclRasCommFini, since RAS reads the queue.
+ncclResult_t ncclDevrErrorQueueFree(struct ncclComm* comm);
+
+// Copy hooks for device code built against 2.31.0 through 2.32.7, whose devComm ends before asyncError.
+ncclResult_t ncclDevCommCopyNewToOld_v23100(ncclComm_t comm, void* oldDevComm, struct ncclDevComm const* newDevComm);
+ncclResult_t ncclDevCommCopyOldToNew_v23100(ncclComm_t comm, struct ncclDevComm* newDevComm, void const* oldDevComm);
+
+// One of NCCL's own GIN barrier requirements; ncclGinDevCommSetup re-sizes it for each backend it tries.
+struct ncclGinBarrierReq {
+  struct ncclDevResourceRequirements* req;
+  struct ncclTeam team;
+  int nBarriers;
+};
+ncclResult_t ncclGinBarrierSizeRequirement(struct ncclComm* comm, struct ncclGinBackendState const* backend,
+                                           struct ncclDevCommCompat const* devCompat,
+                                           struct ncclGinBarrierReq const* barrierReq);
 
 // Check if GIN resources have been requested as part of `reqs`.
 bool ncclGinResourcesRequested(struct ncclDevCommRequirements const* reqs);
+
+int computeLsaTeamSize(struct ncclComm* comm);
+ncclResult_t computeCftSizes(struct ncclComm* comm, int* cftSize, int* cftMcSize);
+// Compute the symmetric VA size (bigSize) from the comm's peer info without any side effects.
+size_t computeBigSize(struct ncclComm* comm);
 
 // Check if there is only one LSA team. This function uses the cached value of comm or computes the
 // value from the comm topology.
@@ -115,10 +173,16 @@ bool ncclDevrIsOneLsaTeam(struct ncclComm* comm);
 // Returns the CUDA version supported by CFT on this GPU, or 0 when CFT is unsupported.
 ncclResult_t ncclGpuCftSupport(struct ncclComm* comm, int* gpuCftSupport, bool* gpuCftMulticastSupport,
                                bool* gpuCftCountedSupport);
+ncclResult_t ncclGpuGetCliqueIds(CUdevice dev, uint32_t* unicastId, uint32_t* multicastId);
 
 // We assume ncclComm has a `ncclDevrState symState` member.
 ncclResult_t ncclDevrInitOnce(struct ncclComm* comm);
 ncclResult_t ncclDevrFinalize(struct ncclComm* comm);
+
+// suspend/resume
+ncclResult_t ncclDevrSuspendCheck(struct ncclComm* comm);
+ncclResult_t ncclDevrSuspend(struct ncclComm* comm);
+ncclResult_t ncclDevrResume(struct ncclComm* comm);
 
 // If found *outWinHost will be populated and *outWinId >= 0, otherwise *outWinId == -1
 ncclResult_t ncclDevrFindWindow(struct ncclComm* comm, void const* userPtr, struct ncclDevrWindow** outWin);
@@ -128,6 +192,11 @@ ncclResult_t ncclDevrWindowRegisterInGroup(struct ncclComm* comm, void* ptr, siz
 
 ncclResult_t ncclDevrCommCreateInternal(struct ncclComm* comm, struct ncclDevCommRequirements* reqs,
                                         struct ncclDevComm* outDevComm, bool isInternal, uint32_t deviceCodeVersion);
+// Queues the creation for the group launch of the caller's enqueue path: the new one when
+// enqueueRearch is true, the legacy one otherwise.
+ncclResult_t ncclDevrCommCreateAsync(struct ncclComm* comm, struct ncclDevCommRequirements const* reqs,
+                                     struct ncclDevComm* outDevComm, bool isInternal, uint32_t deviceCodeVersion,
+                                     bool enqueueRearch);
 void freeDevCommRequirements(struct ncclDevCommRequirements* reqs);
 
 bool ncclDevrWindowIsMultiSegment(struct ncclDevrWindow* win);

@@ -13,8 +13,10 @@ registration, custom reduction operators, and resource management.
 """
 
 from __future__ import annotations
+
+from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import Any, Sequence
+from typing import Any, Self
 
 import numpy as _np
 
@@ -46,6 +48,7 @@ from nccl.core.typing import (
     NcclRedOp,
     NcclGinType,
     NcclGinConnectionType,
+    NcclGinSpecialization,
     NcclHostCftMode,
     NcclNvlsHostMode,
     NcclCftTeamMode,
@@ -56,7 +59,7 @@ from nccl.core.typing import (
     NcclInvalid,
     NcclCommMemStat,
 )
-from nccl.core.utils import UniqueId
+from nccl.core.utils import UniqueId, require_compatible_nccl
 
 _Result = _nccl_bindings.Result
 
@@ -437,7 +440,7 @@ class NCCLCommProperties:
     ``None`` when nccl4py was built against an older NCCL.
 
     See Also:
-        :c:type:`ncclCommProperties` for the description of each field.
+        :c:type:`ncclCommProperties_t` for the description of each field.
     """
 
     rank: int
@@ -674,9 +677,24 @@ class NCCLDevCommRequirements(LowppSpec, lowpp_cls=_nccl_bindings.DevCommRequire
     :py:attr:`NcclGinConnectionType.CUSTOM_STRIDE`, and must be a multiple of
     :py:attr:`NCCLCommProperties.gin_min_stride`. If unset, NCCL uses 1."""
 
+    gin_custom_peers: Sequence[int] | None = None
+    """World ranks to connect for GIN when :py:attr:`gin_connection_type` is
+    :py:attr:`NcclGinConnectionType.CUSTOM_ARRAY`. Order does not matter. Use
+    an empty sequence for no peer connections. Both ranks of each pair must
+    list each other. Ignored if gin_connection_type is not NcclGinConnectionType.CUSTOM_ARRAY."""
+
     gin_type: NcclGinType | None = None
     """GIN transport to require. If unset, NCCL uses
     :py:attr:`NcclGinType.NONE`, accepting any available transport."""
+
+    gin_specializations: NcclGinSpecialization | None = None
+    """GIN specializations to request, as a bitmask of
+    :py:class:`NcclGinSpecialization` values. If unset, NCCL uses
+    :py:attr:`NcclGinSpecialization.NONE`."""
+
+    gin_small_signals_required: bool | None = None
+    """Request GIN small signals. Must match on every rank. If unset, NCCL
+    uses False."""
 
     cft_caps: NcclCftCap | None = None
     """Compute Fabric Transport capabilities to request, as a bitmask of
@@ -752,6 +770,23 @@ def _materialize_coll_config(
         cfg.ext = nodes[0].ptr
 
     return cfg, keepalive
+
+
+def _materialize_gin_custom_peers(
+    peers: Sequence[int] | None,
+) -> _np.ndarray | None:
+    """Build a contiguous ``int32`` peer-rank buffer for ``NCCL_GIN_CONNECTION_CUSTOM_ARRAY``.
+
+    Returns ``None`` when ``peers`` is unset or empty.
+    """
+    if peers is None:
+        return None
+    arr = _np.asarray(peers, dtype=_np.int32)
+    if arr.ndim != 1:
+        raise ValueError("gin_custom_peers must be a one-dimensional sequence of ranks")
+    if arr.size == 0:
+        return None
+    return arr
 
 
 def _materialize_team_requirements(
@@ -912,7 +947,7 @@ class Communicator:
         self._children_in_progress = []
 
     @classmethod
-    def _from_comm(cls, comm: _nccl_bindings.Comm) -> Communicator:
+    def _from_comm(cls, comm: _nccl_bindings.Comm) -> Self:
         """Constructs a communicator from an internal binding wrapper."""
         obj = cls()
         obj._comm = comm
@@ -966,7 +1001,7 @@ class Communicator:
         rank: int,
         unique_id: UniqueId | Sequence[UniqueId],
         config: NCCLConfig | None = None,
-    ) -> Communicator:
+    ) -> Self:
         """Initializes a new NCCL communicator.
 
         Creates a communicator that connects multiple ranks. This is a
@@ -994,7 +1029,7 @@ class Communicator:
     def init_all(
         cls,
         devices: int | Sequence[int] | None = None,
-    ) -> list[Communicator]:
+    ) -> list[Self]:
         """Initializes multiple NCCL communicators for single-process multi-GPU operations.
 
         Creates an array of NCCL communicators, one for each device, within a
@@ -1097,7 +1132,7 @@ class Communicator:
     # --- Communicator APIs ---
     def split(
         self, color: int | None = None, key: int = 0, config: NCCLConfig | None = None
-    ) -> Communicator:
+    ) -> Self:
         """Splits this communicator into sub-communicators based on color values.
 
         Ranks that pass the same ``color`` value will be part of the same
@@ -1149,7 +1184,7 @@ class Communicator:
         exclude_ranks: Sequence[int] | None = None,
         config: NCCLConfig | None = None,
         flag: CommShrinkFlag = CommShrinkFlag.DEFAULT,
-    ) -> Communicator:
+    ) -> Self:
         """Creates a new communicator by removing specified ranks from this one.
 
         Ranks listed in ``exclude_ranks`` are excluded from the new
@@ -1229,40 +1264,39 @@ class Communicator:
         unique_id: UniqueId | None = None,
         rank: int | None = None,
         config: NCCLConfig | None = None,
-    ) -> Communicator:
+    ) -> Self:
         """Grows the communicator by adding new ranks.
 
-        Creates a new communicator that includes both existing ranks from
-        this communicator and new ranks joining the group. There are three
-        roles:
+        Creates a **new** communicator that includes both existing ranks from
+        this communicator and new ranks joining the group. The original
+        communicator is unchanged.  There are two roles in grow:
 
-            - Existing root: the one existing rank that called
-              :py:meth:`get_unique_id`.
-            - Existing non-root: all other existing ranks.
-            - New ranks: ranks joining via a null communicator
-              (``Communicator()``).
+            - Existing ranks: ranks already in an existing communicator.
+            - New ranks: ranks joining the existing communicator.
 
-        This is a collective operation. All ranks (existing and new) must
+        ``grow()`` is a collective operation. All ranks (existing and new) must
         call this method. Usage by role:
 
-            - Existing root: ``new_comm = existing_comm.grow(nranks, uid)``
-            - Existing non-root: ``new_comm = existing_comm.grow(nranks)``
-            - New rank: ``new_comm = Communicator().grow(nranks, uid, rank=assigned_rank)``
+            - Existing rank: ``new_comm = existing_comm.grow(nranks)``
+            - New rank: ``new_comm = Communicator().grow(nranks, uid,
+              rank=assigned_rank)``
 
-        The UID is consumed upon successful grow and cannot be reused.
+        The UID is consumed upon successful grow and cannot be reused.  Exactly
+        one UID should be generated before each grow.
 
         Args:
             nranks: Total number of ranks in the new communicator (existing
                 plus new). All roles must pass the same value.
             unique_id: Unique identifier from :py:meth:`get_unique_id`.
-                Existing root and new ranks must pass the
-                :py:class:`~nccl.core.UniqueId`; existing non-root must pass
-                ``None``. Defaults to ``None``.
+                New ranks must pass the :py:class:`~nccl.core.UniqueId`.
+                Existing ranks may leave this as ``None`` because NCCL does not
+                use this parameter for existing ranks. Defaults to ``None``.
             rank: This rank's ID in the new communicator. New ranks must
                 pass their assigned rank, which must be ``>=`` the parent
-                communicator size. Existing ranks must pass ``None``.
-                Defaults to ``None``.
-            config: Configuration for the new communicator. Defaults to ``None``.
+                communicator size. Existing ranks must pass ``None``. Defaults
+                to ``None``.
+            config: Configuration for the new communicator. Defaults to
+                ``None``.
 
         Returns:
             New :py:class:`Communicator` containing all ranks.
@@ -1468,6 +1502,7 @@ class Communicator:
         return self._rank
 
     @property
+    @require_compatible_nccl
     def properties(self) -> NCCLCommProperties:
         """All properties NCCL reports for this communicator.
 
@@ -1846,7 +1881,8 @@ class Communicator:
 
         Enqueues a signal operation on the specified CUDA stream that
         notifies the target peer rank. The peer can wait for this signal
-        using :py:meth:`wait_signal`.
+        using :py:meth:`wait_signal` with the default consumer, or inside a
+        CUDA kernel with the device consumer selected by ``flags``.
 
         Args:
             peer: Target rank to send the signal to.
@@ -1854,7 +1890,9 @@ class Communicator:
                 ``[0, num_rma_sig)``; see :py:attr:`NCCLConfig.num_rma_sig`.
             context: Context identifier. Must lie in ``[0, num_rma_ctx)``;
                 see :py:attr:`NCCLConfig.num_rma_ctx`.
-            flags: Reserved for future use. Currently must be 0.
+            flags: Signal consumer: ``0`` (default) for :py:meth:`wait_signal`,
+                or ``NCCL_SIGNAL_DEV_ACCESS`` (``1``) for device-side
+                ``ncclRma::waitSignal`` (NCCL 2.33+).
             stream: CUDA stream to enqueue the signal operation on. Defaults
                 to ``None`` (the default stream).
 
@@ -1886,25 +1924,29 @@ class Communicator:
 
         Enqueues a put-with-signal operation on the specified CUDA stream
         that transfers the local buffer contents to the target peer's
-        registered window and notifies that peer. The peer can wait for
-        this signal (and thus for the put to complete) using
-        :py:meth:`wait_signal`. Both the peer's memory and ``local_buffer``
-        must be registered with :py:meth:`register_window`; pass the peer's
-        window handle as ``peer_window`` (e.g. obtained via an allgather of
-        window handles).
+        registered window and notifies that peer. With the default consumer,
+        the peer waits for this signal (and thus for the put to complete)
+        using :py:meth:`wait_signal`; the device consumer instead waits
+        inside a CUDA kernel using ``ncclRma::waitSignal``.
+        Register the source and destination windows for RMA with
+        :py:meth:`register_window`. The window containing ``local_buffer``
+        requires :py:attr:`~nccl.core.WindowFlag.COLL_SYMMETRIC`.
 
         Args:
             local_buffer: Source buffer whose contents are put to the peer.
             peer: Target rank to put the data to and send the signal to.
-            peer_window: Peer's :py:class:`~nccl.core.RegisteredWindowHandle`
-                (from :py:meth:`register_window`).
+            peer_window: The :py:class:`~nccl.core.RegisteredWindowHandle`
+                returned on this rank when collectively registering the
+                destination window. ``peer`` selects the destination rank.
             peer_window_offset: Offset in the peer's window in elements.
                 Defaults to 0.
             signal_index: Signal index identifier. Must lie in
                 ``[0, num_rma_sig)``; see :py:attr:`NCCLConfig.num_rma_sig`.
             context: Context identifier. Must lie in ``[0, num_rma_ctx)``;
                 see :py:attr:`NCCLConfig.num_rma_ctx`.
-            flags: Reserved for future use. Currently must be 0.
+            flags: Signal consumer: ``0`` (default) for :py:meth:`wait_signal`,
+                or ``NCCL_SIGNAL_DEV_ACCESS`` (``1``) for device-side
+                ``ncclRma::waitSignal`` (NCCL 2.33+).
             stream: CUDA stream to enqueue the put_signal operation on.
                 Defaults to ``None`` (the default stream).
 
@@ -2086,7 +2128,7 @@ class Communicator:
         s, r = NcclBuffer(sendbuf), None
         self._validate_buffer_device(s, "sendbuf")
         if root is None or root == self.rank:
-            r = NcclBuffer(recvbuf)
+            r = s if recvbuf is sendbuf else NcclBuffer(recvbuf)
             self._validate_buffer_device(r, "recvbuf")
 
         if r is not None:
@@ -2580,7 +2622,8 @@ class Communicator:
                 ``None``, it is inferred from ``scalar``: Python ``int``
                 becomes ``int64`` and Python ``float`` becomes ``float64``
                 (NumPy's natural dtypes); a NumPy array uses the array's
-                dtype; a device buffer uses the buffer's dtype.
+                dtype; a device buffer uses the buffer's dtype. Host scalars
+                are converted to the specified datatype.
 
         Returns:
             :py:class:`~nccl.core.CustomRedOp` for the PreMulSum operator.
@@ -2597,7 +2640,6 @@ class Communicator:
         self._check_valid("create_pre_mul_sum")
 
         # Determine residence and prepare scalar pointer
-        scalar_array = None  # Will hold host scalar to prevent GC
         residence: _nccl_bindings.ScalarResidence
 
         if isinstance(scalar, (int, float)):
@@ -2620,12 +2662,9 @@ class Communicator:
                     f"NumPy array must contain exactly 1 element for scalar, got {scalar.size} elements"
                 )
 
-            # Ensure contiguous array
-            scalar_array = _np.ascontiguousarray(scalar.ravel())
+            datatype = NcclDataType(scalar.dtype if datatype is None else datatype)
+            scalar_array = _np.ascontiguousarray(scalar, dtype=datatype.numpy_dtype)
             scalar_ptr = scalar_array.ctypes.data
-
-            if datatype is None:
-                datatype = NcclDataType(scalar_array.dtype)
         else:
             # Assume it's NcclSupportedBuffer (device buffer)
             # Use NcclBuffer to handle Buffer, DLPack, CAI, etc.
@@ -2660,13 +2699,29 @@ class Communicator:
         # Create the custom reduction operator
         resource = CustomRedOp(self._comm, scalar_ptr, datatype, residence)
 
-        # Keep scalar_array alive by storing in resource to prevent premature GC
-        # (only needed for host scalars; device buffers are managed by user)
-        if scalar_array is not None:
-            resource._scalar_array = scalar_array
-
         self._resources.append(resource)
         return resource
+
+    def get_rma_dev_handle(self) -> int:
+        """Returns the device handle for kernel-side waits on host RMA signals.
+
+        The handle is available before RMA initialization completes. Kernels
+        may use it only after initialization. The communicator owns the
+        handle, and all kernels using it must finish before finalization begins.
+
+        Available since NCCL 2.33.0.
+
+        Returns:
+            Integer device pointer representing :c:type:`ncclRmaDevHandle_t`.
+
+        Raises:
+            NcclInvalid: If the communicator is not initialized.
+
+        See Also:
+            :py:attr:`NCCLConfig.rma_eager_init`, :c:func:`ncclCommGetRmaDevHandle`
+        """
+        self._check_valid("get RMA device handle")
+        return _nccl_bindings.comm_get_rma_dev_handle(self._comm)
 
     def create_dev_comm(
         self, requirements: NCCLDevCommRequirements | None = None
@@ -2718,6 +2773,12 @@ class Communicator:
         ) = None
 
         reqs = requirements._to_lowpp()
+        
+        if requirements.gin_connection_type == NcclGinConnectionType.CUSTOM_ARRAY:
+            peer_array = _materialize_gin_custom_peers(requirements.gin_custom_peers)
+            reqs.gin_custom_array = 0 if peer_array is None else int(peer_array.ctypes.data)
+            reqs.gin_custom_array_count = 0 if peer_array is None else int(peer_array.size)
+
         if requirements.teams:
             team_nodes, multimem_handles = _materialize_team_requirements(requirements.teams)
             reqs.team_requirements_list = team_nodes[0].ptr

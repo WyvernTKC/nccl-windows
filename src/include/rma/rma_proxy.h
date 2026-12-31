@@ -25,7 +25,8 @@ struct ncclDevrWindow;
 // Signal mode for put-signal operations.
 typedef enum {
   NCCL_SIGNAL_NONE = 0,        // No signaling
-  NCCL_SIGNAL = 1              // Default signal operation
+  NCCL_SIGNAL_HOST = 1,        // Consumed by the host ncclWaitSignal
+  NCCL_SIGNAL_DEVICE = 2       // Consumed by the device wait API
 } ncclSignalMode_t;
 
 struct ncclRmaSignal_t {
@@ -100,9 +101,18 @@ struct ncclRmaProxyDesc {
 
   // Graph capture fields
   struct ncclKernelPlan* persistPlan; // Back reference to persistent plan during clean up
+  // Identity for captured descriptors that have no kernel plan. Graph teardown
+  // matches this pointer and frees the descriptor.
+  struct ncclRmaProxyReclaimToken* reclaimToken;
   bool captured;
   struct ncclCudaGraph graph;
   bool persistDescValid; // Persistent descriptor is valid
+};
+
+// Pointer identity groups the descriptors created by one captured launch.
+// The CUDA graph destructor enqueues a callback with this token as its argument.
+struct ncclRmaProxyReclaimToken {
+  struct ncclComm* comm;
 };
 
 struct ncclRmaProxyCtx {
@@ -116,13 +126,20 @@ struct ncclRmaProxyCtx {
   // Index into rmaComms / rmaHostWins used for this context's data-window handles.
   int collCommIdx;
 
+  //---------Rail addressing---------
+  // Peer-indexing is only used for (1) connect() in ncclRmaProxyConnectOnce (2) iput/iputSignal in ncclRmaProxyIssuePutSignal (3) iput in ncclRmaProxyFlushNicGpuPath
+  // Rail size is comm->nRanks / comm->rmaBaseStride; this rank's rail index is comm->rank / comm->rmaBaseStride.
+
+  // Stride in global rank index between peers this context can address
+  int ctxStride;
+
   //---------Non-graph descriptor queues and synchronization---------
 
   // Lock-free circular buffer for pending Descs
-  size_t queueSize;  // Power of 2 size for pending queue
-  struct ncclRmaProxyDesc** circularBuffers;  // Lock-free circular buffer per peer
-  uint32_t* pis;  // Producer Indices per peer
-  uint32_t* cis;  // Consumer Indices per peer
+  size_t queueSize; // Power of 2 size for pending queue
+  struct ncclRmaProxyDesc** circularBuffers; // Lock-free circular buffer per peer
+  uint32_t* pis; // Producer Indices per peer
+  uint32_t* cis; // Consumer Indices per peer
 
   // Per-rank inProgressQueues: Descs with issued network operations waiting for completion
   struct ncclIntruQueue<struct ncclRmaProxyDesc, &ncclRmaProxyDesc::next>* inProgressQueues;
@@ -143,14 +160,22 @@ struct ncclRmaProxyCtx {
   void* doneSeqsGdrHandle;
 
   // Signal memory layout and management
-  // Each RMA context allocates a signal buffer with the following layout:
+  // Each RMA context allocates a signal buffer holding two tables of the same
+  // shape, the first consumed by ncclWaitSignal on the host and the second by a
+  // kernel waiting through the device API:
   // - One set of nRanks per-rank signal counters per signal index
-  // - Slot within this context is signalIdx * nRanks + rank
-  // Total signal buffer size: (numRmaSig * nRanks) * 8 bytes
+  // - Slot within a table is signalIdx * nRanks + rank
+  // - The kernel-consumed table starts kernelSignalsOffset bytes into the buffer
+  // Total signal buffer size: 2 * (numRmaSig * nRanks) * 8 bytes
   CUmemGenericAllocationHandle signalsCumemhandle;
   void* signalsMhandle;
   uint64_t* signalsDev;
   uint64_t* signalsHost; // Host buffer to track the expected values of the signals
+  // Kernel-consumed table, published through ncclRmaDevCtxState::netSignals.
+  // Producers reach a peer's copy through signalsMhandle at kernelSignalsOffset,
+  // so it needs no registration of its own.
+  uint64_t* kernelSignalsDev;
+  size_t kernelSignalsOffset;
 
   //---------Graph descriptor queues and synchronization---------
 
@@ -188,10 +213,10 @@ struct ncclRmaProxyState {
   // [0, numRmaCtx) followed by NCCL-internal contexts [numRmaCtx, numRmaCtx +
   // numIntCtx) used by the hierarchical CE collectives' rail step. numIntCtx is
   // 0 unless the internal-context guard holds (see ncclRmaProxyConnectOnce).
-  int rmaProxyCtxCount;       // total = numRmaCtx + numIntCtx
-  int numIntCtx;              // count of internal contexts (NCCL_RMA_INT_CTX_PER_NIC * rmaCommCount, or 0)
+  int rmaProxyCtxCount; // total = numRmaCtx + numIntCtx
+  int numIntCtx; // count of internal contexts (NCCL_RMA_INT_CTX_PER_NIC * rmaCommCount, or 0)
   void** rmaProxyCtxs;
-  int rmaProgress;         // RMA progress is enabled
+  int rmaProgress; // RMA progress is enabled
   std::thread thread;
   std::mutex mutex;
   std::condition_variable cond;
@@ -202,6 +227,11 @@ struct ncclRmaProxyState {
 ncclResult_t ncclRmaProxyPutLaunch(struct ncclComm* comm, struct ncclKernelPlan* plan, cudaStream_t stream);
 ncclResult_t ncclRmaProxyWaitLaunch(struct ncclComm* comm, struct ncclKernelPlan* plan, cudaStream_t stream);
 ncclResult_t ncclRmaProxyReclaimPlan(struct ncclComm* comm, struct ncclKernelPlan* plan);
+// Same cleanup as ncclRmaProxyReclaimPlan for descriptors tagged with token
+// instead of an ncclKernelPlan.
+ncclResult_t ncclRmaProxyReclaimDesc(struct ncclComm* comm, struct ncclRmaProxyReclaimToken* token);
+// Scheduler callback. args is the reclaim token, which this frees.
+ncclResult_t ncclRmaProxyReclaimDescCallback(struct ncclComm* comm, void* args);
 
 // RMA Proxy lifecycle functions
 ncclResult_t ncclRmaProxyConnectOnce(struct ncclComm* comm);
@@ -211,8 +241,14 @@ ncclResult_t ncclRmaProxyFinalize(struct ncclComm* comm);
 // collectives: zero-CTA policy, a multi-clique (non-single-LSA) comm, > 1 node.
 bool ncclRmaWantInternalCtx(struct ncclComm* comm);
 
+// Rail-related helper functions
+// world-indexing -> peer-indexing
+ncclResult_t ncclRmaProxyWorldToPeer(const struct ncclRmaProxyCtx* ctx, int worldRank, int* peer);
+// peer-indexing -> world-indexing
+int ncclRmaProxyPeerToWorld(struct ncclComm* comm, int peer);
+
 // RMA Proxy context management
-ncclResult_t ncclRmaProxyCreateContext(struct ncclComm* comm, void* collComm, ncclNetProperties_t props,
+ncclResult_t ncclRmaProxyCreateContext(struct ncclComm* comm, void* collComm, int rankStride, ncclNetProperties_t props,
                                        int collCommIdx, void** outRmaProxyCtx);
 ncclResult_t ncclRmaProxyDestroyContext(ncclRma_t* rmaComm, void* rmaProxyCtx);
 ncclResult_t ncclRmaProxyProgress(ncclRma_t* ncclRma, void* rmaProxyCtx);
@@ -283,7 +319,12 @@ ncclResult_t ncclRmaProxyPutGroupStartParams(struct ncclRmaProxyDesc* desc, CUst
 int ncclRmaProxyPutGroupDoneNumOps(bool persistent);
 ncclResult_t ncclRmaProxyPutGroupDoneParams(struct ncclRmaProxyDesc* desc, CUstreamBatchMemOpParams* params);
 
-// Stream-batch memop param builder for a wait descriptor.
+// Stream-batch memop param builders for a wait descriptor.
+int ncclRmaProxyWaitStartNumOps(const struct ncclRmaProxyDesc* desc);
+ncclResult_t ncclRmaProxyWaitStartParams(struct ncclRmaProxyDesc* desc, CUstreamBatchMemOpParams* params);
+int ncclRmaProxyWaitDoneNumOps(const struct ncclRmaProxyDesc* desc);
+ncclResult_t ncclRmaProxyWaitDoneParams(struct ncclRmaProxyCtx* rmaProxyCtx, struct ncclRmaProxyDesc* desc,
+                                        CUstreamBatchMemOpParams* params);
 int ncclRmaProxyWaitNumStreamOps(const struct ncclRmaProxyDesc* desc);
 ncclResult_t ncclRmaProxyWaitParams(struct ncclRmaProxyCtx* rmaProxyCtx, struct ncclRmaProxyDesc* desc,
                                     CUstreamBatchMemOpParams* params);

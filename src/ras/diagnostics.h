@@ -15,6 +15,9 @@
 #include "ras_internal.h"
 
 struct ncclComm;
+struct ncclTopoNetPropertiesSnapshot;
+
+#define RAS_DIAG_HOST_NAME_LEN 64
 
 typedef enum {
   RAS_DIAG_CHECK_GPU_MODEL = 0,
@@ -28,6 +31,7 @@ typedef enum {
   RAS_DIAG_CHECK_XID_SXID = 8,
   RAS_DIAG_CHECK_NVIDIA_DRIVER_VERSION = 9,
   RAS_DIAG_CHECK_PATHS = 10,
+  RAS_DIAG_CHECK_NET_DEVICE = 11,
   // Must remain last. Add new check IDs above this sentinel and add the corresponding dispatch table entry.
   RAS_DIAG_CHECK_COUNT
 } rasDiagnosticsCheckId;
@@ -37,6 +41,9 @@ struct rasDiagnosticsContext {
   bool hasCommFilter;
   struct rasCommId commFilter;
   int commNRanks; // Rank count of the filtered communicator; 0 when unscoped.
+  int commNProcs; // Processes the filtered communicator spans; 0 when unscoped.
+  const struct rasDiagnosticsPeerEntry* peers; // Processes whose payloads are being summarized; else null.
+  int nPeers;
 };
 
 struct rasDiagnosticsLocalData {
@@ -63,15 +70,26 @@ struct rasDiagnosticsCheck {
   rasDiagnosticsSummarizeFn summarize;
 };
 
-// First field of every per-check record. A check payload is a flat array of fixed-size records.
+// First field of every per-check record. A check payload is a flat array of fixed-size records. In a record of a check
+// about GPUs or processes (rasDiagnosticsScope), commId.hostHash and commId.pidHash identify the host and the GPU (by
+// bus id) or the process instead of the communicator; the rest gives the rank the record is named by.
 struct rasDiagnosticsRankHeader {
   struct rasCommId commId;
   int commRank;
   int commNRanks;
 };
 
+#define RAS_DIAG_NET_PLUGIN_NAME_LEN 32
+
+// A process that answered a gather, so that records of GPUs and processes can name their host from its hash.
+struct rasDiagnosticsPeerEntry {
+  uint64_t hostHash;
+  char hostName[RAS_DIAG_HOST_NAME_LEN];
+};
+
 // Local-only view of a communicator. The collector builds this while holding ncclCommsMutex,
-// then check-specific code consumes it after the lock is released.
+// then check-specific code consumes it after the lock is released. Owned values only; nothing
+// points into the communicator, the plugin, or the topology.
 struct rasDiagnosticsCommSnapshot {
   struct rasDiagnosticsRankHeader rank;
   int cudaDev;
@@ -79,6 +97,12 @@ struct rasDiagnosticsCommSnapshot {
   int64_t busId;
   int localRank;
   int localRanks;
+  uint64_t hostHash;
+  char netPlugin[RAS_DIAG_NET_PLUGIN_NAME_LEN]; // name of the network plugin the communicator uses
+  bool netIbVerbs; // known verbs plugin (InfiniBand or RoCE), so sysfs describes its devices (comm lock held)
+  bool netMergeByRail; // NCCL only merges the devices the plugin put on the same rail (comm lock held)
+  struct ncclTopoNetPropertiesSnapshot* netProps; // owned; properties of every device the plugin exposes
+  int nNetProps;
 };
 
 // One RAS diagnostics gather contribution from one peer:
@@ -88,6 +112,7 @@ struct rasDiagnosticsCommSnapshot {
 struct rasDiagnosticsPeerPayloadHeader {
   int nChecks;
   int payloadBytes; // Includes this header.
+  struct rasDiagnosticsPeerEntry peer;
 };
 
 struct rasDiagnosticsCheckPayloadHeader {
@@ -109,7 +134,7 @@ void rasDiagnosticsClientCleanup(struct rasClient* client);
 
 // RAS_COLL_DIAG collective hooks (variable-size gather to the requester). Implemented in diagnostics.cc and dispatched
 // from collectives.cc, following the RAS_COLL_COMMS *Init/*Merge pattern.
-ncclResult_t rasCollDiagInit(struct rasCollRequest** pReq, size_t* pReqLen, char** pData, int* pNData);
+ncclResult_t rasCollDiagInit(const struct rasCollRequest* req, char** pData, int* pNData);
 ncclResult_t rasCollDiagMerge(struct rasCollective* coll, struct rasMsg* msg);
 // Locally-initiated completion: summarizes the gathered peer payloads owned by the client.
 ncclResult_t rasDiagnosticsResume(struct rasClient* client);

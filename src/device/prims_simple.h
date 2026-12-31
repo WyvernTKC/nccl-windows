@@ -6,6 +6,8 @@
  *************************************************************************/
 
 #include "network/unpack/unpack.h"
+#include "coll_sizes.h"
+#include "nvls_tma_scatter.cuh"
 #include <cassert>
 
 enum primsMode {
@@ -25,6 +27,8 @@ class Primitives<T, RedOp, Fan, Direct, ProtoSimple<SlicePerChunk, StepPerSlice,
                        ConnFifoEnabled = 0x100, DirectWrite = 0x200, DirectRead = 0x400, PatMode = 0x800,
                        NvlsMinPolling = 0x1000, NetDeviceUnpack = 0x2000, AnyNetDeviceUnpack = 0x4000,
                        RoleWaitPatNvls = 0x8000, RolePostPatNvls = 0x10000;
+  static constexpr bool NvlsTmaScatterCapable =
+    Direct == 0 && MaxRecv == 0 && SlicePerChunk == 1 && StepPerSlice == 1 && Apply_PreOp<RedOp, 1>::IsIdentity;
   const int tid, tidInBlock;
   const int nthreads;
   int nworkers;
@@ -41,9 +45,12 @@ class Primitives<T, RedOp, Fan, Direct, ProtoSimple<SlicePerChunk, StepPerSlice,
   T* directBuff = NULL;
   uint64_t* connStepPtr;
   uint64_t connStepCache; // Cache last seen value of (*connStepPtr)
-  int connStepSize; // Connection step size
+  uint32_t connStepSize; // Connection step size in elements
   void* netDeviceHandle;
   uint64_t accSize;
+#if NCCL_NVLS_TMA_SCATTER_ARCH(__CUDA_ARCH__)
+  uint8_t tmaState = 0; // 0: not set up, 1: set up, 2: set up and this thread issues TMA
+#endif
 
   // Don't use barrier 0 as it's used by the final sync
   __device__ void barrier() {
@@ -182,8 +189,7 @@ class Primitives<T, RedOp, Fan, Direct, ProtoSimple<SlicePerChunk, StepPerSlice,
     constexpr int Dst = DstBuf != -1;
 
     nelem = nelem < 0 ? 0 : nelem;
-    int sliceSize = stepSize * StepPerSlice;
-    sliceSize = max(divUp(nelem, 16 * SlicePerChunk) * 16, sliceSize / 32);
+    int sliceSize = ncclSimpleSliceSize(nelem, SlicePerChunk, stepSize * StepPerSlice);
     int slice = 0;
     int offset = 0;
 
@@ -404,14 +410,14 @@ private:
   // Scatter/Gather generic op
   // skip: my own rank order in the buffer chunks
   // shift: peer offset to avoid all ranks sending to or receiving from same peer
-  template <int DirectRecv1, int DirectSend1, int Recv, int Send>
+  template <int DirectRecv1, int DirectSend1, int Recv, int Send, bool Remap = false>
   __device__ __forceinline__ void ScatterGatherOp(intptr_t inpIx, intptr_t outIx, ssize_t totalElem, int peerElem,
-                                                  ssize_t peerOffset, int skip, int shift, bool postOp) {
+                                                  ssize_t peerOffset, int skip, int shift, bool postOp,
+                                                  const int* remap = nullptr) {
     constexpr int DirectRecv = 1 && Direct && DirectRecv1;
     constexpr int DirectSend = 1 && Direct && DirectSend1;
     int offset = 0; // slice offset
-    int sliceSize = stepSize * StepPerSlice;
-    int dataSize = max(DIVUP(peerElem, 16 * SlicePerChunk) * 16, sliceSize / 32);  // per-peer slice size
+    int dataSize = ncclSimpleSliceSize(peerElem, SlicePerChunk, stepSize * StepPerSlice); // per-peer slice size
 
     NVCC_PRAGMA_UNROLL_AUTO
     for (int slice = 0; slice < SlicePerChunk; ++slice) {
@@ -423,13 +429,16 @@ private:
           constexpr int PreOpSrcs = DirectSend ? 0 : 1;
           if (tid == 0) ncclShmem.groups[group].srcs[0] = (T*)ncclShmem.groups[group].userInput + inpIx + offset;
           // realSize is not accurate here; but intra-node does not rely on sizes FIFO
-          waitPeer<0, DirectSend, 0, 1, 1, 0>(0, inpIx, offset, realSize);
+          waitPeer<0, DirectSend, 0, 1, 1, 0>(0, DirectSend ? inpIx : 0, offset, realSize);
           subBarrier();
           NVCC_PRAGMA_UNROLL_AUTO
           // Loop over peers
           for (int j = 0; j < fan.nsend(); j++) {
             int i = (j + shift) % fan.nsend();
-            ssize_t pOffset = i * peerOffset;
+            // Optionally remap the per-peer offset (e.g. the NVLS dense-head index ->
+            // user rank). remap wrappers pass skip<0, so the skip test below stays on i.
+            int slot = Remap ? remap[i] : i;
+            ssize_t pOffset = slot * peerOffset;
             // Skip the data I am responsible of reducing myself
             if (skip >= 0 && i >= skip) pOffset += peerOffset;
             void* src0 = (T*)ncclShmem.groups[group].srcs[0] + pOffset;
@@ -445,15 +454,20 @@ private:
           }
         } else if (Recv) {
           if (tid == 0) ncclShmem.groups[group].dsts[0] = (T*)ncclShmem.groups[group].userOutput + outIx + offset;
-          ssize_t pOffset = index * peerOffset;
-          if (skip >= 0 && index >= skip) pOffset += peerOffset;
-          // Adjust remote index with peer offset in case we are directly pulling from peer's output buffer
-          waitPeer<DirectRecv, 0, 1, 0, 0, 1>(outIx + pOffset, outIx + pOffset, offset, realSize);
+          intptr_t directIx = 0;
+          if (DirectRecv && (flags & RoleWaitRecv)) {
+            int slot = Remap ? remap[index] : index;
+            ssize_t pOffset = slot * peerOffset;
+            if (skip >= 0 && index >= skip) pOffset += peerOffset;
+            directIx = outIx + pOffset;
+          }
+          waitPeer<DirectRecv, 0, 1, 0, 0, 1>(directIx, directIx, offset, realSize);
           subBarrier();
           NVCC_PRAGMA_UNROLL_AUTO
           for (int j = 0; j < fan.nrecv(); j++) {
             int i = (j + shift) % fan.nrecv();
-            pOffset = i * peerOffset;
+            int slot = Remap ? remap[i] : i;
+            ssize_t pOffset = slot * peerOffset;
             if (skip >= 0 && i >= skip) pOffset += peerOffset;
             void* dst0 = (T*)ncclShmem.groups[group].dsts[0] + pOffset;
             ssize_t realPeerSize = min(realSize, totalElem - pOffset);
@@ -609,6 +623,57 @@ private:
       }
     }
   }
+
+#if NCCL_NVLS_TMA_SCATTER_ARCH(__CUDA_ARCH__)
+  __device__ __forceinline__ void tmaScatter(intptr_t inpIx, ssize_t totalElem, int peerElem, ssize_t peerOffset,
+                                             int skip, int shift, uint32_t tileBytes) {
+    assert((nthreads == WARP_SIZE || nthreads == 2 * WARP_SIZE || nthreads == 3 * WARP_SIZE) &&
+           2 * fan.nsend() <= nthreads);
+
+    bool dataStored = false;
+    if (tid < nworkers) {
+      if (tmaState == 0) tmaState = ncclNvlsTmaScatterSetup(ncclShmemPerWarp, tid < WARP_SIZE) ? 2 : 1;
+      if (tid == 0) ncclShmem.groups[group].srcs[0] = (T*)ncclShmem.groups[group].userInput + inpIx;
+      int realSize = max(0, peerElem);
+      waitPeer<0, 0, 0, 1, 1, 0>(0, 0, 0, realSize);
+      subBarrier();
+      for (int j = 0; j < fan.nsend(); j++) {
+        int i = (j + shift) % fan.nsend();
+        ssize_t pOffset = i * peerOffset;
+        if (skip >= 0 && i >= skip) pOffset += peerOffset;
+        ssize_t count = ncclShmem.aborted ? 0 : max(ssize_t(0), min(ssize_t(realSize), totalElem - pOffset));
+        if (count == 0) continue;
+        T* src = (T*)ncclShmem.groups[group].srcs[0] + pOffset;
+        T* dst = (T*)ncclShmem.groups[group].dsts[i];
+        if (dst == nullptr) continue;
+
+        size_t bytes = count * sizeof(T);
+        ncclNvlsTmaScatterSpan span = ncclNvlsTmaScatterSplit(uintptr_t(dst), uintptr_t(src), bytes);
+        if (span.prefix != 0) {
+          void* src0 = src;
+          void* dst0 = dst;
+          reduceCopy<Unroll, RedOp, T, 0, 1, 1, 0, 1, 1, 0>(tid, nworkers, 0, false, 1, &src0, 1, &dst0,
+                                                            ssize_t(span.prefix / sizeof(T)));
+        }
+        if (tmaState == 2)
+          ncclNvlsTmaScatterCopy(ncclShmemPerWarp, tileBytes, (char*)dst + span.prefix, (const char*)src + span.prefix,
+                                 span.bulk);
+        __syncwarp();
+        if (span.suffix != 0) {
+          void* src0 = (char*)src + span.prefix + span.bulk;
+          void* dst0 = (char*)dst + span.prefix + span.bulk;
+          reduceCopy<Unroll, RedOp, T, 0, 1, 1, 0, 1, 1, 0>(tid, nworkers, 0, false, 1, &src0, 1, &dst0,
+                                                            ssize_t(span.suffix / sizeof(T)));
+        }
+        dataStored = true;
+      }
+      if (tmaState == 2) ncclNvlsTmaScatterWait();
+      __syncwarp();
+    }
+    dataStored = barrierAny(dataStored);
+    postPeer<0, 1>(dataStored);
+  }
+#endif
 
 public:
   __device__ Primitives(int tid, int nthreads, int const* recvPeers, int const* sendPeers, void const* inputBuf,
@@ -785,6 +850,9 @@ public:
   }
 
   __device__ ~Primitives() {
+#if NCCL_NVLS_TMA_SCATTER_ARCH(__CUDA_ARCH__)
+    if (tmaState == 2) ncclNvlsTmaScatterRelease(ncclShmemPerWarp);
+#endif
     if (flags & PatMode) {
       if (patNvlsPeer != NULL) patNvlsPeer->conn->step = patNvlsPeer->step;
       return;
@@ -1019,8 +1087,21 @@ public:
   }
 
   __device__ __forceinline__ void scatter(intptr_t inpIx, ssize_t totalElem, int peerElem, ssize_t peerOffset, int skip,
-                                          int shift) {
+                                          int shift, uint32_t tmaTileBytes = 0) {
+#if NCCL_NVLS_TMA_SCATTER_ARCH(__CUDA_ARCH__)
+    if (NvlsTmaScatterCapable && tmaTileBytes != 0) {
+      tmaScatter(inpIx, totalElem, peerElem, peerOffset, skip, shift, tmaTileBytes);
+      return;
+    }
+#endif
     ScatterGatherOp<0, 0, 0, 1>(inpIx, -1, totalElem, peerElem, peerOffset, skip, shift, /*postOp=*/false);
+  }
+  // Like scatter(), but remaps each peer's source offset through `remap` (e.g. the NVLS
+  // dense-head-index -> user-rank table). Assumes skip < 0.
+  __device__ __forceinline__ void scatterRemap(intptr_t inpIx, ssize_t totalElem, int peerElem, ssize_t peerOffset,
+                                               int skip, int shift, const int* remap) {
+    ScatterGatherOp<0, 0, 0, 1, /*Remap=*/true>(inpIx, -1, totalElem, peerElem, peerOffset, skip, shift,
+                                                /*postOp=*/false, remap);
   }
   __device__ __forceinline__ void directScatter(intptr_t inpIx, ssize_t totalElem, int peerElem, ssize_t peerOffset,
                                                 int skip, int shift) {
@@ -1092,6 +1173,12 @@ public:
   __device__ __forceinline__ void gather(intptr_t outIx, ssize_t totalElem, int peerElem, ssize_t peerOffset, int skip,
                                          int shift, bool postOp = false) {
     ScatterGatherOp<0, 0, 1, 0>(-1, outIx, totalElem, peerElem, peerOffset, skip, shift, postOp);
+  }
+  // Like gather(), but remaps each peer's destination offset through `remap` (e.g. the NVLS
+  // dense-head-index -> user-rank table). Assumes skip < 0.
+  __device__ __forceinline__ void gatherRemap(intptr_t outIx, ssize_t totalElem, int peerElem, ssize_t peerOffset,
+                                              int skip, int shift, const int* remap, bool postOp = false) {
+    ScatterGatherOp<0, 0, 1, 0, /*Remap=*/true>(-1, outIx, totalElem, peerElem, peerOffset, skip, shift, postOp, remap);
   }
   __device__ __forceinline__ void directGather(intptr_t outIx, ssize_t totalElem, int peerElem, ssize_t peerOffset,
                                                int skip, int shift) {

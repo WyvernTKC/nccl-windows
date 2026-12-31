@@ -79,7 +79,31 @@ __hidden ncclResult_t pluginGetDeviceMr(void* comm, void* mhandle, void** dptr_m
 __hidden ncclResult_t pluginMakeVDevice(int* d, ncclNetVDeviceProps_t* props) { return ncclInternalError; }
 __hidden ncclResult_t pluginFinalize(void* ctx) { return ncclSuccess; }
 
-const ncclNet_v12_t ncclNetPlugin_v12 = {
+const ncclNet_v14_t ncclNetPlugin_v14 = {
+  .name = PLUGIN_NAME,
+  .init = pluginInit,
+  .devices = pluginDevices,
+  .getProperties = pluginGetProperties,
+  .listen = pluginListen,
+  .connect = pluginConnect,
+  .accept = pluginAccept,
+  .regMr = pluginRegMr,
+  .regMrDmaBuf = pluginRegMrDmaBuf,
+  .deregMr = pluginDeregMr,
+  .isend = pluginIsend,
+  .irecv = pluginIrecv,
+  .iflush = pluginIflush,
+  .test = pluginTest,
+  .closeSend = pluginCloseSend,
+  .closeRecv = pluginCloseRecv,
+  .closeListen = pluginCloseListen,
+  .getDeviceMr = pluginGetDeviceMr,
+  .irecvConsumed = pluginIrecvConsumed,
+  .makeVDevice   = pluginMakeVDevice,
+  .finalize = pluginFinalize
+};
+
+const ncclNet_v13_t ncclNetPlugin_v13 = {
   .name = PLUGIN_NAME,
   .init = pluginInit,
   .devices = pluginDevices,
@@ -105,11 +129,11 @@ const ncclNet_v12_t ncclNetPlugin_v12 = {
 
 #include "tuner.h"
 
-__hidden ncclResult_t tunerPluginInit(void** context, uint64_t commId, size_t nRanks, size_t nNodes, ncclDebugLogger_t logFunction, ncclNvlDomainInfo_v5_t* nvlDomainInfo, ncclTunerConstants_v6_t* constants) { return ncclSuccess; }
+__hidden ncclResult_t tunerPluginInit(void** context, uint64_t commId, size_t rank, size_t nRanks, size_t nNodes, ncclDebugLogger_t logFunction, const ncclOob_v8_t* oob, ncclNvlDomainInfo_v8_t* nvlDomainInfo, ncclTunerConstants_v8_t* constants) { return ncclSuccess; }
 
 __hidden ncclResult_t tunerPluginGetCollInfo(void* context, ncclFunc_t collType, size_t nBytes,
                               int numPipeOps, float** collCostTable, int numAlgo, int numProto,
-                              int regBuff, int* nChannels) {
+                              int regBuff, int oobAllowed, int* nChannels) {
   float (*table)[NCCL_NUM_PROTOCOLS] = (float (*)[NCCL_NUM_PROTOCOLS])collCostTable;
   // Update NCCL core generated cost table. Updated table will be evaluated by NCCL to pick the best algo/proto combo
   if (table[NCCL_ALGO_RING][NCCL_PROTO_SIMPLE] != NCCL_ALGO_PROTO_IGNORE) {
@@ -121,7 +145,7 @@ __hidden ncclResult_t tunerPluginGetCollInfo(void* context, ncclFunc_t collType,
 
 __hidden ncclResult_t tunerPluginFinalize(void* context) { return ncclSuccess; }
 
-const ncclTuner_v6_t ncclTunerPlugin_v6 = {
+const ncclTuner_v8_t ncclTunerPlugin_v8 = {
   .name = PLUGIN_NAME,
   .init = tunerPluginInit,
   .getCollInfo = tunerPluginGetCollInfo,

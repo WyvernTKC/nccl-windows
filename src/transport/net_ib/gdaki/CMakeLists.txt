@@ -54,12 +54,16 @@ set(DOCA_SOURCES
     ${DOCA_HOME}/src/doca_verbs_mlx5dv_wrapper.cpp
     ${DOCA_HOME}/src/doca_verbs_ibv_wrapper.cpp
     ${DOCA_HOME}/src/doca_gpunetio_gdrcopy.cpp
+    ${DOCA_HOME}/src/doca_gpunetio_signal_map.cpp
+    ${DOCA_HOME}/src/doca_verbs_utils.cpp
     ${DOCA_HOME}/src/doca_gpunetio_sdk_wrapper.cpp
     ${DOCA_HOME}/src/doca_verbs_dev_sdk_wrapper.cpp
     ${DOCA_HOME}/src/doca_verbs_umem_sdk_wrapper.cpp
     ${DOCA_HOME}/src/doca_verbs_uar_sdk_wrapper.cpp
     ${DOCA_HOME}/src/doca_verbs_cq_sdk_wrapper.cpp
     ${DOCA_HOME}/src/doca_verbs_qp_sdk_wrapper.cpp
+    ${DOCA_HOME}/src/gpu_dev_compat/doca_gpunetio_dev_compat.cpp
+    ${DOCA_HOME}/src/gpu_dev_compat/doca_gpunetio_dev_verbs_v1.cpp
 )
 
 # Add DOCA sources to parent scope

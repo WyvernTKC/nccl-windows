@@ -18,6 +18,7 @@
 #include "register.h"
 #include "graph.h"
 #include "profiler.h"
+#include "progress_monitor.h"
 #include "allocator.h"
 #include "dev_runtime.h"
 #include "sym_kernels.h"
@@ -87,8 +88,6 @@ enum helperThreadState {
   ThreadStop
 };
 
-#define NCCL_IPC_POOL_SIZE (2 * NCCL_MAX_LOCAL_RANKS * NCCL_MAX_OPS)
-
 struct ncclUserRedOp {
   int freeNext; // -1=allocated, otherwise index of next free entry in array
   ncclDataType_t datatype;
@@ -117,6 +116,13 @@ struct ncclCommCallback {
   struct ncclCommCallback* next;
   ncclResult_t (*fn)(struct ncclComm* comm, struct ncclCommCallback* cb);
 };
+// Host callback queued for the scheduler thread. fn may free args.
+// ncclSchedPollCallbacks frees the callback after fn returns.
+struct ncclSchedCallback {
+  struct ncclSchedCallback* next;
+  ncclResult_t (*fn)(struct ncclComm* comm, void* args);
+  void* args;
+};
 struct ncclCommEventCallback {
   struct ncclCommEventCallback* next;
   cudaEvent_t event;
@@ -140,6 +146,9 @@ struct ncclSharedResources {
   struct ncclComm* owner; /* comm which creates this shared res. */
   struct ncclChannelPeer* peers[MAXCHANNELS];
   struct ncclDevChannelPeer* devPeers[MAXCHANNELS];
+  /* devPeers[c < devPeersSlabChannels] are slices of devPeersSlab */
+  struct ncclDevChannelPeer* devPeersSlab;
+  int devPeersSlabChannels;
   /* P2P operation counter, one per channel */
   uint64_t p2pOpCount[MAXCHANNELS];
   /* Collective operation counter */
@@ -161,9 +170,6 @@ struct ncclSharedResources {
 
   /* proxy related shared res */
   struct ncclProxyState* proxyState;
-
-  // GIN state
-  struct ncclGinState ginState;
 };
 
 struct ncclChannel {
@@ -220,6 +226,8 @@ struct ncclTaskColl {
   ncclRedOp_t opHost;
   struct ncclDevRedOpFull opDev;
   int chunkSteps, sliceSteps;
+  int minChunkPayloadBytes;
+  int chunkSizeBytes;
   // Computed later:
   size_t trafficBytes;
   int32_t nMaxChannels:8;
@@ -228,12 +236,15 @@ struct ncclTaskColl {
   uint32_t isCollnet:1, isNvls:1, isSymLast:1;
   uint32_t devFuncId:29;
   int regBufType;
+  bool nvlsTmaScatter;
   cudaEvent_t launchCompletionEvent;
   // number of elements in planner->ipcMemQueue associated with this collective
   int nCleanupQueueElts;
 
   struct ncclDevrWindow* sendWin;
   struct ncclDevrWindow* recvWin;
+  int ceMethodId; // Selected CE method; Auto defers legacy UC/MC selection.
+  ncclHierCeCopyModes hierCeCopy;
   ncclSymRegType_t winRegType;
   void* sendMhandle;
   void* recvMhandle;
@@ -248,9 +259,9 @@ struct ncclTaskColl {
 
   // Profiler plugin
   int eActivationMask;
-  void* groupApiEventHandle;
-  void* collApiEventHandle;
-  void* eventHandle;
+  struct ncclProfilerEventRef groupApiEventHandle;
+  struct ncclProfilerEventRef apiEventHandle;
+  struct ncclProfilerEventRef eventHandle;
   uint8_t nChannels;
   // Inclusive channel range this task ran on; mirrors devWork->channelLo/Hi.
   uint8_t channelLo;
@@ -264,7 +275,7 @@ struct ncclTaskColl {
   int nvlsCTAs;
   int cgaClusterSize;
   // Resolved algorithm selection, captured at append time for the same reason.
-  uint64_t algMask;    // set bit == algorithm allowed by the filter; 0 == automatic (no filter)
+  ncclTuningMask algMask; // set bit == algorithm allowed by the filter; 0 == automatic (no filter)
   int forceAlgSelection; // 1 (default) == error on unsatisfiable selection; 0 == fall back to automatic
   int CTAPolicy;  // resolved effective CTAPolicy for this task
   // Per-call profiler annotation (0 == untagged), resolved at task-append time and
@@ -281,15 +292,16 @@ struct ncclTaskBcast {
   ncclDataType_t datatype;
   int root;
   int ringDepth;
+  cudaEvent_t launchCompletionEvent;
 
   // what computes after...
   int32_t algorithm:8, protocol:8;
 
   // Profiler plugin
   int eActivationMask;
-  void* groupApiEventHandle;
-  void* collApiEventHandle;
-  void* eventHandle;
+  struct ncclProfilerEventRef groupApiEventHandle;
+  struct ncclProfilerEventRef apiEventHandle;
+  struct ncclProfilerEventRef eventHandle;
   uint8_t nChannels;
   uint64_t profilerTag; // Per-call profiler annotation (0 == untagged)
 };
@@ -304,13 +316,15 @@ struct ncclTaskP2p {
   int root;
   size_t bytes;
   bool allowUB;
+  int maxCTAs;
+  int collOpCount; // Zero for explicit P2P; otherwise identifies the originating collective.
   cudaEvent_t launchCompletionEvent;
 
   // Profiler plugin
   int eActivationMask;
-  void* groupApiEventHandle;
-  void* p2pApiEventHandle;
-  void* eventHandle;
+  struct ncclProfilerEventRef groupApiEventHandle;
+  struct ncclProfilerEventRef apiEventHandle;
+  struct ncclProfilerEventRef eventHandle;
   uint8_t nChannels;
   uint64_t profilerTag; // Per-call profiler annotation (0 == untagged)
   // Per-direction channels used by this task; read by the profiler to emit and
@@ -348,9 +362,9 @@ struct ncclTaskRma {
 
   // Profiler plugin
   int eActivationMask;
-  void* groupApiEventHandle;
-  void* rmaApiEventHandle;
-  void* eventHandle;
+  struct ncclProfilerEventRef groupApiEventHandle;
+  struct ncclProfilerEventRef apiEventHandle;
+  struct ncclProfilerEventRef eventHandle;
   uint8_t nChannels;
 };
 
@@ -404,9 +418,9 @@ struct ncclKernelPlan {
   struct ncclIntruQueue<struct ncclProxyOp, &ncclProxyOp::enqNext> proxyOpQueue;
 
   // Profiler plugin
-  void* groupApiEventHandle;
-  void* kernelLaunchEventHandle;
-  void* groupEventHandle;
+  struct ncclProfilerEventRef groupApiEventHandle;
+  struct ncclProfilerEventRef kernelLaunchEventHandle;
+  struct ncclProfilerEventRef groupEventHandle;
 };
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -497,7 +511,11 @@ struct ncclKernelPlanner {
   struct Peer* peers /*[nRanks]*/;
   int nTasksColl, nTasksP2p, nTasksBcast, nTasksRma;
   int nTasksP2pSend, nTasksP2pRecv;
-  int nCollConfigLaunchCompletionEvents; // Original event-bearing collective requests in this group.
+  int p2pCollOpCount;
+  bool p2pCollNeedsIsolation;
+  struct ncclIntruQueue<struct ncclTaskP2p, &ncclTaskP2p::next> p2pCollTaskQueue;
+  cudaEvent_t collConfigLaunchCompletionEvent; // First non-null event passed in this group.
+  bool collConfigLaunchCompletionEventMismatch;
 
   struct {
     int minBcastPeer;  /* initialized to INT_MAX */
@@ -559,13 +577,23 @@ struct ncclKernelPlanner {
 };
 
 #define NCCL_MAGIC 0x0280028002800280 // Nickel atomic number is 28.
+#define NCCL_COMM_SIMULATION_SKIP 0x01
+
+// Which enqueue path a communicator takes while the rearch path is enabled; decided in
+// ncclTaskPrepare.
+enum ncclEnqueuePath {
+  ncclEnqueuePathRearch = 0,
+  ncclEnqueuePathPending, // some process holds several ranks: decided at the first collective
+  ncclEnqueuePathLegacy,  // one thread drives several ranks
+};
 
 typedef enum ncclGroupTaskType {
   ncclGroupTaskTypeCollective = 0,
   ncclGroupTaskTypeSymRegister = 1,
   ncclGroupTaskTypeRawTask = 2,
   ncclGroupTaskTypeMgmtTask = 3,
-  ncclGroupTaskTypeNum = 4,
+  ncclGroupTaskTypeDestroyTask = 4, // comms being destroyed; dropped at group end instead of left
+  ncclGroupTaskTypeNum = 5,
 } ncclGroupTaskType_t;
 
 struct ncclCommSymTeams;
@@ -591,6 +619,9 @@ struct ncclComm {
   int* topParentRanks;
   int* topParentLocalRanks;
   struct ncclChannel channels[MAXCHANNELS];
+  /* devPeers and devRingUserRanks of all channels */
+  char* channelMetadata;
+  int channelMetadataNumChannels;
   struct ncclPeerInfo* peerInfo;
   struct ncclTopoSystem* topo;
   struct ncclProxyConnector* gproxyConn;
@@ -599,6 +630,7 @@ struct ncclComm {
   int minNetCount; // Minimum number of network devices local to a rank
   float minLocalNetBw; // Minimum total network bandwidth local to a GPU
   float minNetBw; // Minimum bw of any network device local to a rank
+  int maxDevsPerNic; // Maximum number of physical devices in any merged network device
 
   ncclNet_t* ncclNet;
   void* netContext;
@@ -609,6 +641,7 @@ struct ncclComm {
   ncclNetDeviceType netDeviceType;
   ncclCollNet_t* ncclCollNet;
   void* collNetContext;
+  int collNetUBDirect; // All ranks support CUDA application buffers without registration handles
   void* bootstrap;
   bool isGrow; // true if this comm is created via ncclCommGrow
   // Bitmasks for ncclTransportP2pSetup
@@ -683,6 +716,9 @@ struct ncclComm {
   int p2pnChannelsPerPeer;
   int p2pSchedGroupSize;
   int p2pMaxPeers;
+  // A2A NET peer envelope derived from the P2P channel schedule.
+  int p2pA2aMinPeers;
+  int p2pA2aMaxPeers;
 
   // Should this comm allocate LL buffers for network P2P connections?
   bool allocP2pNetLLBuffers;
@@ -691,6 +727,7 @@ struct ncclComm {
   int buffSizes[NCCL_NUM_PROTOCOLS];
   int p2pChunkSize;
   int nvlsChunkSize;
+  int nvlsTmaScatterTileBytes;
 
   // Cross-clique P2P: when true, use global rank for IPC buffer indexing
   bool p2pCrossClique;
@@ -699,6 +736,7 @@ struct ncclComm {
 
   // Tuner values
   struct ncclTuningContext_t tuningContext;
+  ncclTuningMask defaultAlgoMask; // NCCL_TUNING_MASK_ALL minus NVLS ids disabled by nvlsHostMode
 
   /* This attribute can indicate the states of communicators and return code of
    * asynchronous NCCL operations. */
@@ -732,6 +770,7 @@ struct ncclComm {
   struct ncclComm* intraNext; // next of intra-process comms, intraComm0 is head
   int intraRank;
   int intraRanks;
+  enum ncclEnqueuePath enqueuePath;
   uint32_t intraBarrierPhase;
   char intraPad1[64 - sizeof(uint64_t)];
   uint64_t intraBarrierCounter; // only used if this is intraComm0
@@ -772,6 +811,7 @@ struct ncclComm {
   // Subset of those in groupNext list. Holds 0x1 if not needing preconnect.
   struct ncclComm* preconnectNext;
   int localPersistentRefs; // number of persistent plan-lists capturing this comm
+  int captureRef; // number of captured CE and RMA launches referencing this comm
   struct P2pSchedulePair {
     int sendRank;
     int recvRank;
@@ -800,6 +840,9 @@ struct ncclComm {
   // Queue of things for the main thread to do
   int reclaimSteps;
   struct ncclIntruQueueMpsc<struct ncclCommCallback, &ncclCommCallback::next> callbackQueue;
+  // Captured descriptors reclaimed by ncclSchedPollCallbacks.
+  // The CUDA graph destructor only enqueues the callback.
+  struct ncclIntruQueueMpsc<struct ncclSchedCallback, &ncclSchedCallback::next> schedCallbackQueue;
 
   ncclConfig_t config;
   // initState is to more conveniently reclaim resources when errors happen.
@@ -816,8 +859,13 @@ struct ncclComm {
 
   // Tuning plugin
   int tunerPluginLoaded;
+  int tunerOobCapable; // The tuner plugin implements an API version that receives OOB collectives
   ncclTuner_t* tuner;
   void* tunerContext;
+  // OOB collectives offered to the tuner plugin, on a bootstrap state private to the tuner.
+  struct ncclTunerOobContext* tunerOob;
+  // Sticky abort flag of the tuner OOB state: set on comm abort/revoke and before tuner finalize, never reset.
+  uint32_t tunerOobAbortFlag;
 
   // Profiler plugin
   void* profilerContext;
@@ -827,18 +875,34 @@ struct ncclComm {
   struct ncclProfilerCommState profiler;
 
   // RAS GPU-resident counters support
-  // Pinned host mirror of the NCCL progress counters.
+  // Host mirror published under ncclCommsMutex after a successful, within-budget sample.
   struct ncclProgressCountersBlock* hostCountersBlock;
-  // Device counters written by kernels.
-  struct ncclProgressCountersBlock* deviceCountersBlock;
-  // CPU/GPU timer offset cached per device.
-  int64_t gpuTimerOffsetNs;
+  // Sticky mask of slots with work not covered by the generic-kernel counters.
+  static_assert(NCCL_NUM_PROGRESS_COUNTERS <= 32, "Uninstrumented-slot mask is too small");
+  uint32_t rasCounterUninstrumentedSlotMask;
+  // Sticky mask of slots whose seqNumber omits graph replays.
+  static_assert(NCCL_NUM_FUNCTIONS <= 32, "Host-count graph-unsafe mask is too small");
+  uint32_t rasHostCountGraphUnsafeMask;
+  // The sampler writes the following three fields and the RAS gather reads them, both under ncclCommsMutex.
+  // Start of each slot's current no-progress episode; zero if none.
+  uint64_t rasCounterNoProgressSinceNs[NCCL_NUM_PROGRESS_COUNTERS];
+  // When each legacy slot's completed count was first observed at its current value; zero if never.
+  uint64_t rasCounterCompletedChangedNs[NCCL_NUM_FUNCTIONS];
+  // Start of the published sample's read window, so freshness includes read time; zero before the first sample.
+  uint64_t rasCounterLastRefreshNs;
+  ncclCounterMonitorState rasCounterMonitorState;
+  uint64_t rasCounterMonitorStartNs; // Successful setup; bounds first-sample waiting.
+  struct ncclGpuProgressCounterMonitor* progressCounterMonitor;
+  struct ncclProgressCountersBlock* mappedCountersBlock;
   // Intrusive link in the per-device progress-counter registration list.
   struct ncclComm* nextProgressRegistration;
 
   // RMA state
   struct ncclRmaState rmaState;
   struct ncclIntruQueue<struct ncclRmaCeInitTask, &ncclRmaCeInitTask::next> rmaCeInitTaskQueue;
+
+  // GIN state
+  struct ncclGinState ginState;
 
   // Debug check
   struct ncclIntruQueue<struct ncclArgsInfo, &ncclArgsInfo::next> argsInfoQueue;
@@ -854,6 +918,10 @@ struct ncclComm {
   bool isAllCudaP2p; // Raw CUDA capability (for local ranks only).
   bool isAllDirectNvlink; // All GPUs are directly connected to each other through NVLink.
   int symmetricSupport;
+  bool genkPeerTable; // GenK without symmetric memory, see ncclGenkPeerTableSupported()
+  bool genkUnavailable; // there was no memory for the buffers of that mode
+  struct ncclGenkPeerShared* genkPeerShared; // only used if this is intraComm0
+  struct ncclTuningCache* tuningCache; // results of ncclTuningCompute() in peer pointer table mode
   int gpuCftSupport;
   bool gpuCftMulticastSupport;
   bool gpuCftCountedSupport;
@@ -864,6 +932,11 @@ struct ncclComm {
   ncclGinConnectionType_t globalGinSupport;
   bool globalRmaProxySupport;
   bool hostRmaSupport;
+
+  int rmaBaseStride;      // determined by NIC
+  uint32_t rmaBaseStride_rcp32; // idivRcp32(rmaBaseStride) for idivFast32 on the proxy hot path
+  int rmaUserCtxStride;   // determined by NVLD/user environment variable
+
   int childCount;
 
   struct ncclDevrState devrState; // The symmetric runtime state
@@ -876,12 +949,24 @@ struct ncclComm {
   uint64_t endMagic;
 };
 
+int64_t ncclParamEnqueueRearchEnable();
+
+// A communicator with several ranks driven by one thread takes the legacy enqueue path: the
+// rearch group end spawns a thread per rank of the clique, which costs far more than the launch.
+inline bool ncclCommEnqueueRearch(const struct ncclComm* comm) {
+  return ncclParamEnqueueRearchEnable() && comm->enqueuePath != ncclEnqueuePathLegacy;
+}
+
 inline bool ncclNvlsTransportEnabled(const struct ncclComm* comm) {
   return comm->nvlsSupport && !(comm->config.nvlsHostMode & ncclNvlsHostModeDisableTransport);
 }
 
 inline bool ncclNvlsSymmetricMultimemEnabled(const struct ncclComm* comm) {
   return comm->nvlsSupport && !(comm->config.nvlsHostMode & ncclNvlsHostModeDisableSymmetricMultimem);
+}
+
+inline ncclTuningMask ncclCommDefaultAlgoMask(const struct ncclComm* comm) {
+  return comm->defaultAlgoMask != 0 ? comm->defaultAlgoMask : NCCL_TUNING_MASK_ALL;
 }
 
 static_assert(offsetof(struct ncclComm, startMagic) == 0, "startMagic must be the first field of ncclComm");
@@ -911,6 +996,13 @@ inline ncclResult_t ncclCommPollCallbacks(struct ncclComm* comm, bool waitSome) 
   }
   NCCLCHECK(result);
   return ncclSuccess;
+}
+
+inline int ncclCommNMaxChannels(struct ncclComm* comm, int isCollNet, int isNvls) {
+  if (isNvls) {
+    return isCollNet ? std::min(comm->nChannels, comm->nvlsChannels) : comm->nvlsChannels;
+  }
+  return comm->nChannels; // CollNet-only and plain both use nChannels
 }
 
 inline ncclResult_t ncclCommPollEventCallbacks(struct ncclComm* comm, bool waitSome) {
@@ -995,6 +1087,8 @@ static inline ncclRedOp_t ncclUserRedOpMangle(ncclComm* comm, ncclRedOp_t op) {
 
 ncclResult_t ncclCommEnsureReady(ncclComm_t comm);
 ncclResult_t ncclCommSetAsyncError(ncclComm_t comm, ncclResult_t nextState);
+ncclResult_t ncclComputeBuffSizes(struct ncclComm* comm);
+ncclResult_t ncclParseCommConfig(ncclComm_t comm, ncclConfig_t* config);
 
 // Process-wide NCCL_CTA_POLICY env override, or NCCL_CONFIG_UNDEF_INT when unset/invalid.
 int ncclGetEnvCtaPolicy();

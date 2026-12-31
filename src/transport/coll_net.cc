@@ -692,7 +692,7 @@ static ncclResult_t sendProxyFree(struct ncclProxyConnection* connection, struct
     struct connectMapMem* mems = resources->map.mems;
     NCCLCHECK(ncclCudaHostFree(mems[NCCL_NET_MAP_HOSTMEM].cpuPtr));
     NCCLCHECK(ncclCudaFree(mems[NCCL_NET_MAP_DEVMEM].cpuPtr, proxyState->memManager));
-    if (mems[NCCL_NET_MAP_GDCMEM].cpuPtr) NCCLCHECK(ncclGdrCudaFree(resources->gdrDesc, proxyState->memManager));
+    NCCLCHECK(ncclGdrCudaFree(resources->gdrDesc, proxyState->memManager));
     NCCLCHECK(sharedBuffersDestroy(connection->collNet, proxyState));
     NCCLCHECK(sharedFree(proxyState, connection->collNet, resources->netDev));
     if (ncclAtomicRefCountDecrement(&connection->collNet->refCount) == 0) free(connection->collNet);
@@ -719,7 +719,7 @@ static ncclResult_t recvProxyFree(struct ncclProxyConnection* connection, struct
     struct connectMapMem* mems = resources->map.mems;
     NCCLCHECK(ncclCudaHostFree(mems[NCCL_NET_MAP_HOSTMEM].cpuPtr));
     NCCLCHECK(ncclCudaFree(mems[NCCL_NET_MAP_DEVMEM].cpuPtr, proxyState->memManager));
-    if (mems[NCCL_NET_MAP_GDCMEM].cpuPtr) NCCLCHECK(ncclGdrCudaFree(resources->gdrDesc, proxyState->memManager));
+    NCCLCHECK(ncclGdrCudaFree(resources->gdrDesc, proxyState->memManager));
     NCCLCHECK(sharedBuffersDestroy(connection->collNet, proxyState));
     NCCLCHECK(sharedFree(proxyState, connection->collNet, resources->netDev));
     if (ncclAtomicRefCountDecrement(&connection->collNet->refCount) == 0) free(connection->collNet);
@@ -872,9 +872,10 @@ static ncclResult_t collNetRegIallgather(struct ncclProxyState* proxyState, stru
       sub->offset += nBytes;
     }
     TRACE(NCCL_NET,
-          "sendProxy [%ld/%d] registered Iallgather posted sizePerRank %ld winOffset %ld recvSize %ld isOneRPN %d "
+          "sendProxy [%ld/%d] %s Iallgather posted sizePerRank %ld winOffset %ld recvSize %ld isOneRPN %d "
           "request %p",
-          sub->transmitted, sub->nsteps, sizePerRank, winOffset, nBytes, sub->isOneRPN, *request);
+          sub->transmitted, sub->nsteps, sub->sendMhandle ? "registered" : "user-buffer", sizePerRank, winOffset,
+          nBytes, sub->isOneRPN, *request);
   }
   return ncclSuccess;
 }
@@ -1017,7 +1018,7 @@ static ncclResult_t sendProxyProgress(struct ncclProxyState* proxyState, struct 
         int buffSlot = (sub->base + sub->received) % NCCL_STEPS;
         volatile struct ncclConnFifo* connFifo = (volatile struct ncclConnFifo*)resources->recvMem->connFifo;
         volatile uint64_t* recvTail = &resources->recvMem->tail;
-        // device progresses tail by only 1 for registered buffers
+        // device progresses tail by only 1 in one-RPN user-buffer mode
         uint64_t tail = sub->base + (sub->reg && sub->isOneRPN ? 0 : sub->received);
         if ((connFifo[buffSlot].size != -1 || sub->reg) && (*recvTail > tail)) {
           if (args->coll != ncclFuncAllReduce && sub->reg == 0) {
@@ -1355,19 +1356,12 @@ ncclResult_t ncclCollnetLocalRegisterBuffer(struct ncclComm* comm, const void* u
                                             int* outRegBufFlag, void** outHandle) {
   ncclResult_t ret = ncclSuccess;
   struct ncclReg* regRecord = NULL;
-  bool isValid = false;
-  void* base = NULL;
-  size_t baseSize = 0;
 
   *outRegBufFlag = 0;
   *outHandle = NULL;
   if (comm && userbuff && buffSize > 0) {
     NCCLCHECKGOTO(ncclRegFind(comm, userbuff, buffSize, &regRecord), ret, fail);
-    NCCLCHECKGOTO(ncclRegLocalIsValid(regRecord, &isValid), ret, fail);
-    if (isValid) {
-      CUCHECKGOTO(cuMemGetAddressRange((CUdeviceptr*)&base, &baseSize, (CUdeviceptr)userbuff), ret, fail);
-      if ((uint64_t)base + baseSize < (uint64_t)userbuff + buffSize) goto exit;
-    }
+    if (regRecord && regRecord->numSegments > 1) goto exit;
     NCCLCHECKGOTO(collnetRegisterBuffer(comm, userbuff, buffSize, type, regRecord, outRegBufFlag, outHandle), ret,
                   fail);
   }
@@ -1402,9 +1396,11 @@ ncclResult_t ncclCollnetGraphRegisterBuffer(
 
   *outRegBufFlag = 0;
   if (comm && userbuff && buffSize > 0) {
-    CUCHECKGOTO(cuMemGetAddressRange((CUdeviceptr*)&base, &baseSize, (CUdeviceptr)userbuff), ret, fail);
-    if ((uint64_t)base + baseSize < (uint64_t)userbuff + buffSize) goto exit;
-    NCCLCHECKGOTO(ncclCommGraphRegister(comm, base, baseSize, (void**)&regRecord), ret, fail);
+    NCCLCHECKGOTO(ncclCuMemGetAddressRange((CUdeviceptr)userbuff, buffSize, (CUdeviceptr*)&base, &baseSize, NULL), ret,
+                  fail);
+    NCCLCHECKGOTO(ncclCommGraphRegister(comm, base, baseSize, (void**)&regRecord, /*allowMultiSegment=*/false), ret,
+                  fail);
+    if (regRecord == NULL) goto exit;
     NCCLCHECKGOTO(collnetRegisterBuffer(comm, userbuff, buffSize, type, regRecord, outRegBufFlag, outHandle), ret,
                   fail);
 
@@ -1848,7 +1844,8 @@ ncclResult_t ncclCollNetSetup(ncclComm_t comm, ncclComm_t parent, struct ncclTop
 
   // Verify CollNet setup across ranks after trying all channels
   NCCLCHECKGOTO(ncclTransportCollNetCheck(comm, collNetSetupFail), ret, fail);
-  TRACE(NCCL_INIT, "rank %d Connected inter-node CollNet", rank);
+  TRACE(NCCL_INIT, "rank %d Connected inter-node CollNet, CUDA buffers without handles: %s", rank,
+        comm->collNetUBDirect ? "supported" : "unsupported");
 
 exit:
   free(infos);
@@ -1856,6 +1853,7 @@ exit:
 fail:
   ncclTransportCollNetFree(comm);
   comm->config.collnetEnable = 0;
+  comm->collNetUBDirect = 0;
   goto exit;
 }
 

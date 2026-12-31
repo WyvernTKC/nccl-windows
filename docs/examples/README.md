@@ -13,7 +13,7 @@ to effectively use NCCL in their applications. The examples progress from basic
 concepts to advanced usage patterns, with each example featuring a detailed
 README file. The APIs and features covered here are far from the complete set of
 what NCCL provides. The [NCCL
-Documentation](https://docs.nvidia.com/deeplearning/nccl/user-guide/docs/index.html)
+Documentation](https://docs.nvidia.com/deeplearning/nccl/user-guide/index.html)
 includes a detailed description of NCCL features and APIs.
 
 These examples showcase individual features but are not intended to maximize the
@@ -47,8 +47,9 @@ communicate in a simple ring pattern.
 
 ### [Collectives](03_collectives/)
 
-This sample implementation shows the most basic NCCL collective communication
-call.
+These examples show basic AllReduce communication and per-collective
+configuration, including resource limits, algorithm selection, and environment
+precedence with the shared pthread/MPI launcher.
 
 ## Advanced Features
 
@@ -77,7 +78,7 @@ using User Buffer Registration with common collectives.
 ### [Symmetric Memory Registration](05_symmetric_memory/)
 
 Since 2.27, NCCL supports window registration, which allows users to register
-local buffers into NCCL window and enables extreme low latency and high
+local buffers into a NCCL window and enables extremely low latency and high
 bandwidth communication in NCCL. This folder provides sample implementation
 using Symmetric Memory Registration with common collectives.
 
@@ -122,7 +123,6 @@ aggregation, completion, synchronization, and performance measurement.
 - The same prerequisites as building NCCL from source.
 - Users can optionally add `MPI_HOME` for an MPI library in a non-standard
   location.
-- Python 3 is required if you want to run the `python/` variants.
 
 ## Build Steps
 The examples can be built while building the NCCL library from source. Users can
@@ -182,7 +182,7 @@ build these examples:
 - `CUDA_VISIBLE_DEVICES`: Comma delimited list of GPUs visible to the
   application.
 - All other NCCL [environment
-  variables](https://docs.nvidia.com/deeplearning/nccl/user-guide/docs/env.html)
+  variables](https://docs.nvidia.com/deeplearning/nccl/user-guide/env.html)
   apply.
 
 ## Supported OS
@@ -192,5 +192,5 @@ Linux
 Each example includes a /Common Issues and Solutions/ section for the individual
 tests. For general runtime issues use the debug output enabled by setting
 `NCCL_DEBUG=INFO` for detailed logging. The
-[Troubleshooting](https://docs.nvidia.com/deeplearning/nccl/user-guide/docs/troubleshooting.html)
+[Troubleshooting](https://docs.nvidia.com/deeplearning/nccl/user-guide/troubleshooting.html)
 section of the NCCL documentation also includes many helpful tips.

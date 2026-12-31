@@ -24,19 +24,32 @@ INCFLAGS  = -I. -I.. -I$(BUILDDIR)/include -I../include -I../include/plugin
 NVCUFLAGS += $(INCFLAGS) --compiler-options "-fPIC -fvisibility=hidden"
 CXXFLAGS  += $(INCFLAGS)
 
-NVCUFLAGS_SYM += -ccbin $(CXX) $(CXXSTD) --expt-extended-lambda -Xptxas -maxrregcount=128 -Xfatbin -compress-all
+# Genk may launch up to 640 threads, while Symk remains capped at 512 threads.
+NVCUFLAGS_SYM_GENK := -ccbin $(CXX) $(CXXSTD) --expt-extended-lambda
+NVCUFLAGS_SYM += $(NVCUFLAGS_SYM_GENK) -Xptxas -maxrregcount=128 $(NVCC_COMPRESS)
+NVCUFLAGS_GENK += $(NVCUFLAGS_SYM_GENK) -Xptxas -maxrregcount=96 $(NVCC_COMPRESS)
 NVCUFLAGS_SYM += $(INCFLAGS) --compiler-options "-fPIC -fvisibility=hidden"
-# So that nccl_device.h includes gin__funcs.h and common.cu / symmetric GIN kernels get ncclGin_BackendMask<12> definition
+NVCUFLAGS_GENK += $(INCFLAGS) --compiler-options "-fPIC -fvisibility=hidden"
+# So that nccl_device.h includes gin__funcs.h and device GIN kernels get ncclGin_BackendMask<12> definition
 ifeq ($(NCCL_OS_LINUX), 1)
 NVCUFLAGS += -DNCCL_OS_LINUX
 NVCUFLAGS_SYM += -DNCCL_OS_LINUX -DDOCA_GPUNETIO_USE_CUDA_WRAPPER -DDOCA_VERBS_USE_NET_WRAPPER
+NVCUFLAGS_GENK += -DNCCL_OS_LINUX -DDOCA_GPUNETIO_USE_CUDA_WRAPPER -DDOCA_VERBS_USE_NET_WRAPPER
+endif
+# Device asserts run in every kernel thread: debug builds only, unless DEVICE_ASSERTS=1.
+DEVICE_ASSERTS ?= $(DEBUG)
+ifeq ($(DEVICE_ASSERTS), 0)
+NVCUFLAGS += -DNDEBUG
+NVCUFLAGS_SYM += -DNDEBUG
+NVCUFLAGS_GENK += -DNDEBUG
 endif
 #NVCUFLAGS_SYM += --ptx
+#NVCUFLAGS_GENK += --ptx
 
 SAY = @bash -c 'path="$$2"; [[ "$$(realpath "$$2")" =~ ^$(subst .,\.,$(abspath $(NCCLDIR)))/(.*)$$ ]] && path="$${BASH_REMATCH[1]}"; printf "%-15s %s\n" "$$1" "$$path"' SAY
 
 COMPILE.cu = $(NVCC) $(NVCUFLAGS) -dc $2 -o $1
-COMPILE.kernel = $(NVCC) $(NVCUFLAGS) -dw $2 -o $1
+COMPILE.kernel = $(NVCC) $(NVCUFLAGS) -c --relocatable-device-code=false $2 -o $1
 COMPILE.cc = $(CXX) $(CXXFLAGS) -c $2 -o $1
 define COMPILE
 @$(SAY) "Compiling" $2;\
@@ -56,9 +69,19 @@ define COMPILE_SYM
 @$(SAY) "Compiling" $2;\
  mkdir -p $(dir $1);\
  if [[ -n "$3" ]]; then\
- $(NVCC) $(NVCUFLAGS_SYM) $3 -dw $2 -o $1;\
+ $(NVCC) $(NVCUFLAGS_SYM) $3 -c --relocatable-device-code=false $2 -o $1;\
  else\
- touch $2.empty.cu; $(NVCC) $(NVCUFLAGS_SYM) -dw $2.empty.cu -o $1; rm $2.empty.cu;\
+ touch $2.empty.cu; $(NVCC) $(NVCUFLAGS_SYM) -c --relocatable-device-code=false $2.empty.cu -o $1; rm $2.empty.cu;\
+ fi
+endef
+
+define COMPILE_GENK
+@$(SAY) "Compiling" $2;\
+ mkdir -p $(dir $1);\
+ if [[ -n "$3" ]]; then\
+ $(NVCC) $(NVCUFLAGS_GENK) $3 -c --relocatable-device-code=false $2 -o $1;\
+ else\
+ touch $2.empty.cu; $(NVCC) $(NVCUFLAGS_GENK) -c --relocatable-device-code=false $2.empty.cu -o $1; rm $2.empty.cu;\
  fi
 endef
 
@@ -83,11 +106,20 @@ $(OBJDIR)/gensrc: generate.py
 	  (bar='!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!'; \
 	   printf "\n$${bar}\nERROR: Building NCCL requires a Python 3 installation invokable as 'python3'.\n$${bar}\n\n" 1>&2; \
 	   exit 1)) \
-	&& NCCL_EXACT_KERNEL_NAMES="$(NCCL_EXACT_KERNEL_NAMES)" ./generate.py $@ "$(ONLY_FUNCS)"
+	&& NCCL_EXACT_KERNEL_NAMES="$(NCCL_EXACT_KERNEL_NAMES)" python3 ./generate.py $@ "$(ONLY_FUNCS)"
 
 $(OBJDIR)/gensrc/symmetric: $(OBJDIR)/gensrc symmetric/generate.py
 	@mkdir -p $@
-	./symmetric/generate.py $@
+	python3 ./symmetric/generate.py $@
+
+# Named after the option value, so changing SYM_GENK_PROFILE in a built tree reruns the generator.
+GENK_PROFILE_FLAG := $(OBJDIR)/genk_profile_$(SYM_GENK_PROFILE)
+$(GENK_PROFILE_FLAG): ALWAYS_REBUILD
+	@[ -e $@ ] || { mkdir -p $(OBJDIR) && rm -f $(OBJDIR)/genk_profile_* && touch $@; }
+
+$(OBJDIR)/gensrc/general: $(OBJDIR)/gensrc general/generate.py $(GENK_PROFILE_FLAG)
+	@mkdir -p $@
+	SYM_GENK="$(SYM_GENK)" SYM_GENK_PROFILE="$(SYM_GENK_PROFILE)" python3 ./general/generate.py $@
 
 # The trailing ";" is necessary to make this an "empty recipe":
 # https://www.gnu.org/software/make/manual/html_node/Empty-Recipes.html
@@ -95,11 +127,16 @@ $(OBJDIR)/gensrc/rules.mk: $(OBJDIR)/gensrc ;
 
 $(OBJDIR)/gensrc/symmetric/rules.mk: $(OBJDIR)/gensrc/symmetric ;
 
+$(OBJDIR)/gensrc/general/rules.mk: $(OBJDIR)/gensrc/general ;
+
 -include $(OBJDIR)/gensrc/rules.mk
 # "gensrc/rules.mk" populates $(LIB_OBJS_GEN)
 
 -include $(OBJDIR)/gensrc/symmetric/rules.mk
 # "gensrc/symmetric/rules.mk" populates $(LIB_OBJS_SYM_GEN)
+
+-include $(OBJDIR)/gensrc/general/rules.mk
+# "gensrc/general/rules.mk" populates $(LIB_OBJS_GENK_GEN)
 
 SRCS = common.cu onerank.cu
 
@@ -109,7 +146,7 @@ SRCS = common.cu onerank.cu
 #   - common.cu.o is in LIB_OBJS -> device link (dlink) -> DEVGLUE_OBJ -> MANIFEST.
 #   - src/Makefile links libnccl.so with $$(cat $(DEVMANIFEST)), so device objs (incl. common.cu.o) are in the .so.
 #   - test/perf links with -lnccl; the test's device code references the symbol; it is resolved from the .so.
-LIB_OBJS = $(patsubst %, $(OBJDIR)/%.o, $(SRCS)) $(LIB_OBJS_GEN) $(LIB_OBJS_SYM_GEN)
+LIB_OBJS = $(patsubst %, $(OBJDIR)/%.o, $(SRCS)) $(LIB_OBJS_GEN) $(LIB_OBJS_SYM_GEN) $(LIB_OBJS_GENK_GEN)
 
 $(OBJDIR)/%.o: % $(OBJDIR)/%.d
 	$(call COMPILE,$@,$<)
@@ -120,6 +157,9 @@ $(OBJDIR)/genobj/%.o: $(OBJDIR)/gensrc $(OBJDIR)/genobj/%.d
 $(OBJDIR)/genobj/symmetric/%.o: $(OBJDIR)/gensrc/symmetric $(OBJDIR)/genobj/symmetric/%.d
 	$(call COMPILE,$@,$(OBJDIR)/gensrc/symmetric/$*)
 
+$(OBJDIR)/genobj/general/%.o: $(OBJDIR)/gensrc/general $(OBJDIR)/genobj/general/%.d
+	$(call COMPILE,$@,$(OBJDIR)/gensrc/general/$*)
+
 $(OBJDIR)/%.d: %
 	$(call DEPENDS,$@,$<)
 
@@ -129,9 +169,12 @@ $(OBJDIR)/genobj/%.d: $(OBJDIR)/gensrc/%
 $(OBJDIR)/genobj/symmetric/%.d: $(OBJDIR)/gensrc/symmetric/%
 	$(call DEPENDS,$@,$<)
 
+$(OBJDIR)/genobj/general/%.d: $(OBJDIR)/gensrc/general/%
+	$(call DEPENDS,$@,$<)
+
 # Device link: combine all device .o (incl. common.cu.o with GIN symbol) into device_glue.o
 $(DEVGLUE_OBJ): $(LIB_OBJS)
-	$(NVCC) $(NVCUFLAGS) -dlink $^ -o $@
+	$(NVCC) $(NVCUFLAGS) --cudadevrt=none -dlink $^ -o $@
 
 # Manifest lists device objs for src/Makefile; they get linked into libnccl.so so tests can resolve device symbols
 $(MANIFEST): $(LIB_OBJS) $(DEVGLUE_OBJ)
@@ -140,7 +183,8 @@ $(MANIFEST): $(LIB_OBJS) $(DEVGLUE_OBJ)
 -include $(wildcard $(OBJDIR)/*.d)
 -include $(wildcard $(OBJDIR)/genobj/*.d)
 -include $(wildcard $(OBJDIR)/genobj/symmetric/*.d)
+-include $(wildcard $(OBJDIR)/genobj/general/*.d)
 
-.PHONY: clean
+.PHONY: clean ALWAYS_REBUILD
 clean:
 	rm -rf $(OBJDIR)

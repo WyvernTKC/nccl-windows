@@ -10,56 +10,83 @@
 #include "p2p.h"
 #include "p2p_resiliency.h"
 
-NCCL_PARAM(IbGidIndex, "IB_GID_INDEX", -1);
-NCCL_PARAM(IbRoutableFlidIbGidIndex, "IB_ROUTABLE_FLID_GID_INDEX", 1);
-NCCL_PARAM(IbRoceVersionNum, "IB_ROCE_VERSION_NUM", 2);
-NCCL_PARAM(IbTimeout, "IB_TIMEOUT", 20);
-NCCL_PARAM(IbRetryCnt, "IB_RETRY_CNT", 7);
-NCCL_PARAM(IbPkey, "IB_PKEY", 0);
+DEFINE_NCCL_PARAM(
+  ncclParamIbGidIndex, int32_t, NCCL_IB_GID_INDEX, NCCL_PARAM_VAL_AUTO,
+  NCCL_PARAM_FLAG_CACHED | NCCL_PARAM_FLAG_PUBLISHED,
+  ncclParamCombo(ncclParamBounded(0),
+                 makeOptions(makeOption("AUTO", NCCL_PARAM_VAL_AUTO, "NCCL will automatically determine the GID"),
+                             makeOption("-1", NCCL_PARAM_VAL_AUTO, "Legacy value of AUTO"))),
+  "Global ID index used in RoCE mode. If set to AUTO, NCCL will automatically "
+  "determine the GID.");
+DEFINE_NCCL_PARAM(ncclParamIbRoutableFlidIbGidIndex, int32_t, NCCL_IB_ROUTABLE_FLID_GID_INDEX, 1,
+                  NCCL_PARAM_FLAG_CACHED, NCCL_PARAM_DEFAULT, "GID index for routable FLID");
+DEFINE_NCCL_PARAM(ncclParamIbRoceVersionNum, int32_t, NCCL_IB_ROCE_VERSION_NUM, 2,
+                  NCCL_PARAM_FLAG_CACHED | NCCL_PARAM_FLAG_PUBLISHED, NCCL_PARAM_DEFAULT,
+                  "RoCE version for GID dynamically selected by NCCL when IB_GID_INDEX is unset.");
+DEFINE_NCCL_PARAM(ncclParamIbTimeout, uint8_t, NCCL_IB_TIMEOUT, 20, NCCL_PARAM_FLAG_CACHED | NCCL_PARAM_FLAG_PUBLISHED,
+                  ncclParamBounded<uint8_t>(0),
+                  "InfiniBand Verbs timeout. Computed as 4.096us * 2^timeout. Values 0-31. "
+                  "Value of 0 or >=32 results in infinite timeout value. "
+                  "For example, the default NCCL_IB_TIMEOUT=20 will set the IB verbs timeout as "
+                  "4.096 * 2^20 = 4,294,967.296us (or ~4.3s).");
+DEFINE_NCCL_PARAM(ncclParamIbRetryCnt, uint8_t, NCCL_IB_RETRY_CNT, 7,
+                  NCCL_PARAM_FLAG_CACHED | NCCL_PARAM_FLAG_PUBLISHED, ncclParamBounded<uint8_t>(0, 7),
+                  "InfiniBand retry count. Valid values 0-7.");
+DEFINE_NCCL_PARAM(ncclParamIbPkey, uint16_t, NCCL_IB_PKEY, 0, NCCL_PARAM_FLAG_CACHED, NCCL_PARAM_DEFAULT,
+                  "InfiniBand partition key");
 NCCL_PARAM(IbPkeyValue, "IB_PKEY_VALUE", -1);
-NCCL_PARAM(IbUseInline, "IB_USE_INLINE", 0);
-NCCL_PARAM(IbSl, "IB_SL", -1);
-NCCL_PARAM(IbTc, "IB_TC", -1);
-NCCL_PARAM(IbFifoTc, "IB_FIFO_TC", -1);
-NCCL_PARAM(IbEceEnable, "IB_ECE_ENABLE", 1);
+DEFINE_NCCL_PARAM(ncclParamIbUseInline, bool, NCCL_IB_USE_INLINE, false, NCCL_PARAM_FLAG_CACHED, NCCL_PARAM_DEFAULT,
+                  "Use inline data for IB sends");
+// per IB spec, SL value can be 0-15
+DEFINE_NCCL_PARAM(
+  ncclParamIbSl, int32_t, NCCL_IB_SL, NCCL_PARAM_VAL_AUTO, NCCL_PARAM_FLAG_CACHED | NCCL_PARAM_FLAG_PUBLISHED,
+  ncclParamCombo(ncclParamBounded(0, 15), makeOptions(makeOption("AUTO", NCCL_PARAM_VAL_AUTO,
+                                                                 "Use comm's Traffic Class or 0 as the Service Level"),
+                                                      makeOption("-1", NCCL_PARAM_VAL_AUTO, "Legacy value of AUTO"))),
+  "InfiniBand Service Level. "
+  "If set to AUTO, NCCL will use comm's Traffic Class or 0 as the Service Level.");
+// per IB spec, TC value can be 0-0xFF
+DEFINE_NCCL_PARAM(ncclParamIbTc, int32_t, NCCL_IB_TC, NCCL_PARAM_VAL_AUTO,
+                  NCCL_PARAM_FLAG_CACHED | NCCL_PARAM_FLAG_PUBLISHED,
+                  ncclParamCombo(ncclParamBounded(0, 0xFF),
+                                 makeOptions(makeOption("AUTO", NCCL_PARAM_VAL_AUTO, "Use comm's Traffic Class or 0"),
+                                             makeOption("-1", NCCL_PARAM_VAL_AUTO, "Legacy value of AUTO"))),
+                  "InfiniBand Traffic Class. "
+                  "If set to AUTO, NCCL will use comm's Traffic Class or 0.");
+// per IB spec, TC value can be 0-0xFF
+DEFINE_NCCL_PARAM(ncclParamIbFifoTc, int32_t, NCCL_IB_FIFO_TC, NCCL_PARAM_VAL_AUTO,
+                  NCCL_PARAM_FLAG_CACHED | NCCL_PARAM_FLAG_PUBLISHED,
+                  ncclParamCombo(ncclParamBounded(0, 0xFF),
+                                 makeOptions(makeOption("AUTO", NCCL_PARAM_VAL_AUTO, "Use sender side's NCCL_IB_TC"),
+                                             makeOption("-1", NCCL_PARAM_VAL_AUTO, "Legacy value of AUTO"))),
+                  "InfiniBand Traffic Class for control messages. "
+                  "If set to AUTO, NCCL will use sender side's Traffic Class which is controlled by "
+                  "NCCL_IB_TC.");
+DEFINE_NCCL_PARAM(ncclParamIbEceEnable, bool, NCCL_IB_ECE_ENABLE, true,
+                  NCCL_PARAM_FLAG_CACHED | NCCL_PARAM_FLAG_PUBLISHED, NCCL_PARAM_DEFAULT,
+                  "Enable querying Enhanced Connection Establishment (ECE) capabilities on IB/RoCE, "
+                  "and initialize ECE metadata to send to the remote.");
 
 extern int64_t ncclParamIbOooRq();
 
 struct ncclIbDevExtraProps {
   bool oooRq;
-};
-
-enum ncclIbCommState {
-  ncclIbCommStateStart = 0,
-  ncclIbCommStateConnect = 1,
-  ncclIbCommStateAccept = 3,
-  ncclIbCommStateSend = 4,
-  ncclIbCommStateRecv = 5,
-  ncclIbCommStateConnecting = 6,
-  ncclIbCommStateConnected = 7,
-  ncclIbCommStatePendingReady = 8,
-  ncclIbCommStateSendDevList = 9,
-  ncclIbCommStateRecvDevList = 10,
-};
-
-struct ncclIbCommStage {
-  enum ncclIbCommState state;
-  int offset;
-  void* buffer;
-  void* comm;
+  int32_t tag;
 };
 
 struct ncclIbHandle {
   union ncclSocketAddress connectAddr; // Filled by the target
   uint64_t magic; // random number to help debugging
-  struct ncclIbCommStage stage; // Used by the other side when connecting
   // GIDs of the listener's device PFs, used by the connector to find a local
   // NIC on the same subnet (for multi-subnet RoCE direct-connect topologies).
   // Zero-valued slots are ignored (validGid() returns false).
   union ibv_gid listenGids[2];
 };
 
-NCCL_PARAM(IbQpsPerConn, "IB_QPS_PER_CONNECTION", 1);
+DEFINE_NCCL_PARAM(ncclParamIbQpsPerConn, int32_t, NCCL_IB_QPS_PER_CONNECTION, 1,
+                  NCCL_PARAM_FLAG_CACHED | NCCL_PARAM_FLAG_PUBLISHED, ncclParamBounded(1, 128),
+                  "Number of IB queue pairs per connection. Useful on multi-level fabrics for "
+                  "routing entropy.");
 NCCL_PARAM(IbSubnetAwareRouting, "IB_SUBNET_AWARE_ROUTING", 0);
 NCCL_PARAM(IbSubnetPrefixLen, "IB_SUBNET_PREFIX_LEN", 24);
 
@@ -84,11 +111,17 @@ ncclResult_t ncclIbInitCommDevBase(int ibDevN, struct ncclIbNetCommDevBase* base
 }
 
 ncclResult_t ncclIbDestroyBase(struct ncclIbNetCommDevBase* base) {
-  NCCLCHECK(wrap_ibv_destroy_cq(base->cq));
+  if (base->cq != NULL) {
+    NCCLCHECK(wrap_ibv_destroy_cq(base->cq));
+    base->cq = NULL;
+  }
 
-  std::lock_guard<std::mutex> lock(ncclIbDevs[base->ibDevN].mutex);
-  if (0 == --ncclIbDevs[base->ibDevN].pdRefs) {
-    NCCLCHECK(wrap_ibv_dealloc_pd(ncclIbDevs[base->ibDevN].pd));
+  if (base->pd != NULL) {
+    std::lock_guard<std::mutex> lock(ncclIbDevs[base->ibDevN].mutex);
+    if (0 == --ncclIbDevs[base->ibDevN].pdRefs) {
+      NCCLCHECK(wrap_ibv_dealloc_pd(ncclIbDevs[base->ibDevN].pd));
+    }
+    base->pd = NULL;
   }
   return ncclSuccess;
 }
@@ -311,7 +344,7 @@ ncclResult_t ncclIbGetGidIndex(struct ibv_context* context, uint8_t portNum, str
 
   // for ROCE
   *gidIndex = ncclParamIbGidIndex();
-  if (*gidIndex >= 0) {
+  if (*gidIndex > NCCL_PARAM_VAL_AUTO) {
     return ncclSuccess;
   }
 
@@ -827,7 +860,8 @@ void ncclIbSetTrafficClass(void* ctx, int trafficClass) {
 }
 
 ncclResult_t ncclIbConnectImpl(void* ctx, int dev, void* opaqueHandle, void** sendComm,
-                               ncclNetDeviceHandle_t** /*sendDevComm*/, int nQpsPerDev, int envTrafficClass) {
+                               ncclNetDeviceHandle_t** /*sendDevComm*/, int nQpsPerDev, int envTrafficClass,
+                               int32_t connTag) {
   ncclResult_t ret = ncclSuccess;
   struct ncclIbHandle* handle = (struct ncclIbHandle*)opaqueHandle;
 
@@ -836,12 +870,16 @@ ncclResult_t ncclIbConnectImpl(void* ctx, int dev, void* opaqueHandle, void** se
   // For single-subnet or IB deployments, all GIDs are zero → dev stays unchanged.
   if (ncclParamIbSubnetAwareRouting()) NCCLCHECK(ncclIbFindDevBySubnet(handle->listenGids, 2, dev, &dev));
 
-  struct ncclIbCommStage* stage = &handle->stage;
-  struct ncclIbSendComm* comm = (struct ncclIbSendComm*)stage->comm;
+  // On the first call, allocate the comm and return it in *sendComm, with ncclInProgress, until the connect completes.
+  struct ncclIbSendComm* comm = (struct ncclIbSendComm*)*sendComm;
+  if (comm == NULL) {
+    NCCLCHECK(ncclIbMalloc((void**)&comm, sizeof(struct ncclIbSendComm)));
+    *sendComm = comm;
+  }
+  struct ncclIbCommStage* stage = &comm->stage;
   int ready;
 
   uint8_t link_layer = IBV_LINK_LAYER_UNSPECIFIED;
-  *sendComm = NULL;
 
   if (stage->state == ncclIbCommStateConnect) goto ib_connect_check;
   if (stage->state == ncclIbCommStateSendDevList) goto ib_send_dev_list;
@@ -855,19 +893,17 @@ ncclResult_t ncclIbConnectImpl(void* ctx, int dev, void* opaqueHandle, void** se
   }
   stage->buffer = NULL;
 
-  NCCLCHECK(ncclIbMalloc((void**)&comm, sizeof(struct ncclIbSendComm)));
   NCCLCHECKGOTO(ncclIbSendCommInit(comm), ret, fail);
   NCCLCHECKGOTO(ncclIbStatsInit(&comm->base.stats), ret, fail);
   NCCLCHECKGOTO(ncclSocketInit(&comm->base.sock, &handle->connectAddr, handle->magic, ncclSocketTypeNetIb, NULL, 1),
                 ret, fail);
-  stage->comm = comm;
   stage->state = ncclIbCommStateConnect;
   NCCLCHECKGOTO(ncclSocketConnect(&comm->base.sock), ret, fail);
 
 ib_connect_check:
   /* since ncclSocketConnect is async, we must check if connection is complete */
   NCCLCHECKGOTO(ncclSocketReady(&comm->base.sock, &ready), ret, fail);
-  if (!ready) return ncclSuccess;
+  if (!ready) return ncclInProgress;
 
   // IB Setup
   struct ncclIbMergedDev* mergedDev;
@@ -885,6 +921,8 @@ ib_connect_check:
   memcpy(stage->buffer, &mergedDev->vProps, sizeof(ncclNetVDeviceProps_t));
 
   struct ncclIbDevExtraProps exProps;
+  memset(&exProps, 0, sizeof(exProps));
+  exProps.tag = connTag;
   exProps.oooRq = true;
   for (int i = 0; i < mergedDev->vProps.ndevs; i++) {
     int ibDevN = mergedDev->vProps.devs[i];
@@ -898,7 +936,7 @@ ib_connect_check:
 ib_send_dev_list:
   NCCLCHECK(ncclSocketProgress(NCCL_SOCKET_SEND, &comm->base.sock, stage->buffer,
                                sizeof(ncclNetVDeviceProps_t) + sizeof(struct ncclIbDevExtraProps), &stage->offset));
-  if (stage->offset != (sizeof(ncclNetVDeviceProps_t) + sizeof(struct ncclIbDevExtraProps))) return ncclSuccess;
+  if (stage->offset != (sizeof(ncclNetVDeviceProps_t) + sizeof(struct ncclIbDevExtraProps))) return ncclInProgress;
 
   stage->state = ncclIbCommStateRecvDevList;
   stage->offset = 0;
@@ -906,7 +944,7 @@ ib_send_dev_list:
 ib_recv_dev_list:
   NCCLCHECK(ncclSocketProgress(NCCL_SOCKET_RECV, &comm->base.sock, stage->buffer,
                                sizeof(ncclNetVDeviceProps_t) + sizeof(struct ncclIbDevExtraProps), &stage->offset));
-  if (stage->offset != (sizeof(ncclNetVDeviceProps_t) + sizeof(struct ncclIbDevExtraProps))) return ncclSuccess;
+  if (stage->offset != (sizeof(ncclNetVDeviceProps_t) + sizeof(struct ncclIbDevExtraProps))) return ncclInProgress;
   stage->offset = 0;
   ncclNetVDeviceProps_t remoteVProps;
   int trafficClass;
@@ -1028,10 +1066,10 @@ ib_recv_dev_list:
   }
   trafficClass = ncclIbGetTrafficClass(ctx);
   meta.addr = (uint64_t)comm->ctsFifo;
-  meta.sl = (ncclParamIbSl() != -1)                        ? ncclParamIbSl() :
+  meta.sl = (ncclParamIbSl() != NCCL_PARAM_VAL_AUTO)       ? ncclParamIbSl() :
             (trafficClass != NCCL_NET_TRAFFIC_CLASS_UNDEF) ? trafficClass :
                                                              NCCL_IB_SL_DEFAULT;
-  meta.tc = (envTrafficClass != -1)                        ? envTrafficClass :
+  meta.tc = (envTrafficClass != NCCL_PARAM_VAL_AUTO)       ? envTrafficClass :
             (trafficClass != NCCL_NET_TRAFFIC_CLASS_UNDEF) ? trafficClass :
                                                              NCCL_IB_TC_DEFAULT;
   meta.remSpeedBufAddr = comm->remoteSpeedMr ? (uint64_t)&comm->remoteSpeedBuf : 0;
@@ -1046,7 +1084,7 @@ ib_recv_dev_list:
 ib_send:
   NCCLCHECKGOTO(ncclSocketProgress(NCCL_SOCKET_SEND, &comm->base.sock, stage->buffer, sizeof(meta), &stage->offset),
                 ret, fail);
-  if (stage->offset != sizeof(meta)) return ncclSuccess;
+  if (stage->offset != sizeof(meta)) return ncclInProgress;
 
   stage->state = ncclIbCommStateConnecting;
   stage->offset = 0;
@@ -1058,7 +1096,7 @@ ib_connect:
   NCCLCHECKGOTO(ncclSocketProgress(NCCL_SOCKET_RECV, &comm->base.sock, stage->buffer, sizeof(ncclIbConnectionMetadata),
                                    &stage->offset),
                 ret, fail);
-  if (stage->offset != sizeof(remMeta)) return ncclSuccess;
+  if (stage->offset != sizeof(remMeta)) return ncclInProgress;
 
   memcpy(&remMeta, stage->buffer, sizeof(ncclIbConnectionMetadata));
 
@@ -1118,16 +1156,18 @@ ib_connect:
 ib_send_ready:
   NCCLCHECKGOTO(ncclSocketProgress(NCCL_SOCKET_SEND, &comm->base.sock, &comm->base.ready, sizeof(int), &stage->offset),
                 ret, fail);
-  if (stage->offset != sizeof(int)) return ncclSuccess;
+  if (stage->offset != sizeof(int)) return ncclInProgress;
 
-  *sendComm = comm;
-exit:
+fail:
   if (stage->buffer) free(stage->buffer);
+  stage->buffer = NULL;
   stage->state = ncclIbCommStateStart;
   return ret;
-fail:
-  free(comm);
-  goto exit;
+}
+
+ncclResult_t ncclIbConnectAbort(void* sendComm) {
+  // The comm holds the connect state while the connect is in progress; closing it also releases that state.
+  return ncclIbCloseSend(sendComm);
 }
 
 ncclResult_t ncclIbConnect(void* ctx, int dev, void* opaqueHandle, void** sendComm,
@@ -1135,7 +1175,8 @@ ncclResult_t ncclIbConnect(void* ctx, int dev, void* opaqueHandle, void** sendCo
   return ncclIbConnectImpl(ctx, dev, opaqueHandle, sendComm, sendDevComm, ncclParamIbQpsPerConn(), ncclParamIbTc());
 }
 
-NCCL_PARAM(IbWarnRailLocal, "IB_WARN_RAIL_LOCAL", 0);
+DEFINE_NCCL_PARAM(ncclParamIbWarnRailLocal, bool, NCCL_IB_WARN_RAIL_LOCAL, false, NCCL_PARAM_FLAG_CACHED,
+                  NCCL_PARAM_DEFAULT, "Warn when using local rail for IB");
 
 ncclResult_t ncclIbCheckVProps(ncclNetVDeviceProps_t* vProps1, ncclNetVDeviceProps_t* vProps2) {
   ncclNetVDeviceProps_t outVProps = {0};
@@ -1284,7 +1325,7 @@ static ncclResult_t ncclIbReceiverQpsCreateToRts(ncclIbRecvComm* rComm, struct n
     struct ncclIbQpRtrAttr* rtrAttr = &localQp->rtrAttr;
     rtrAttr->mtu = ibDev->portAttr.active_mtu;
     rtrAttr->linkLayer = remDevInfo->link_layer;
-    rtrAttr->tc = (remDevInfo->link_layer == IBV_LINK_LAYER_ETHERNET && ncclParamIbFifoTc() != -1) ?
+    rtrAttr->tc = (remDevInfo->link_layer == IBV_LINK_LAYER_ETHERNET && ncclParamIbFifoTc() != NCCL_PARAM_VAL_AUTO) ?
                     ncclParamIbFifoTc() :
                     remMeta->tc;
     rtrAttr->sl = remMeta->sl;
@@ -1412,7 +1453,8 @@ ncclResult_t ncclIbReceiverPrePostReceiveWorkRequests(struct ncclIbRecvComm* rec
   return ncclSuccess;
 }
 
-NCCL_PARAM(IbGdrFlushDisable, "GDR_FLUSH_DISABLE", 0);
+DEFINE_NCCL_PARAM(ncclParamIbGdrFlushDisable, bool, NCCL_GDR_FLUSH_DISABLE, false, NCCL_PARAM_FLAG_CACHED,
+                  NCCL_PARAM_DEFAULT, "If set, disables GPU Direct RDMA flush");
 
 ncclResult_t ncclIbAcceptImpl(void* listenComm, void** recvComm, ncclNetDeviceHandle_t** /*recvDevComm*/,
                               int nQpsPerDev) {
@@ -1474,6 +1516,7 @@ ib_recv_dev_list:
 
   memcpy(&exProps, (char*)stage->buffer + sizeof(ncclNetVDeviceProps_t), sizeof(exProps));
   rComm->base.remOooRq = exProps.oooRq;
+  rComm->base.remTag = exProps.tag;
 
   // Reduce the physical device list and store in the connection base
   struct ncclIbMergedDev* mergedDev;
@@ -1718,6 +1761,8 @@ ncclResult_t ncclIbAccept(void* listenComm, void** recvComm, ncclNetDeviceHandle
 ncclResult_t ncclIbCloseSend(void* sendComm) {
   struct ncclIbSendComm* comm = (struct ncclIbSendComm*)sendComm;
   if (comm) {
+    // The connect may not have completed
+    if (comm->stage.buffer) free(comm->stage.buffer);
     for (int q = 0; q < comm->base.nqps; q++)
       ncclIbWqeLatReportQpSummary(&comm->base, comm->base.qps[q].devIndex, &comm->base.qps[q]);
 
@@ -1737,6 +1782,7 @@ ncclResult_t ncclIbCloseSend(void* sendComm) {
 
     for (int i = 0; i < comm->base.vProps.ndevs; i++) {
       struct ncclIbSendCommDev* commDev = comm->devs + i;
+      if (commDev->base.cq == NULL) continue; // Device not initialized: the connect did not complete
       if (commDev->ctsFifoMr != NULL) NCCLCHECK(wrap_ibv_dereg_mr(commDev->ctsFifoMr));
       if (commDev->cmplsRecordsMr != NULL) NCCLCHECK(wrap_ibv_dereg_mr(commDev->cmplsRecordsMr));
       if (commDev->putSignalScratchpadMr != NULL) NCCLCHECK(wrap_ibv_dereg_mr(commDev->putSignalScratchpadMr));

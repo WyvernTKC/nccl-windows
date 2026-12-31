@@ -27,39 +27,6 @@ typedef enum {
   ncclNumFuncs = 8
 } ncclFunc_t;
 
-#define NCCL_NUM_ALGORITHMS 7 // Tree/Ring/CollNet*
-#define NCCL_ALGO_UNDEF -1
-#define NCCL_ALGO_TREE 0
-#define NCCL_ALGO_RING 1
-#define NCCL_ALGO_COLLNET_DIRECT 2
-#define NCCL_ALGO_COLLNET_CHAIN 3
-#define NCCL_ALGO_NVLS 4
-#define NCCL_ALGO_NVLS_TREE 5
-#define NCCL_ALGO_PAT 6
-
-#define NCCL_NUM_PROTOCOLS 3 // Simple/LL/LL128
-#define NCCL_PROTO_UNDEF -1
-#define NCCL_PROTO_LL 0
-#define NCCL_PROTO_LL128 1
-#define NCCL_PROTO_SIMPLE 2
-
-#define NCCL_ALGO_PROTO_IGNORE -1.0
-
-#define NCCL_HW_NVLINK 0
-#define NCCL_HW_PCI 1
-#define NCCL_HW_NET 2
-#define NCCL_NUM_HW_LINKS 3
-
-#define NCCL_VOLTA_COMPCAP_IDX 0
-#define NCCL_AMPERE_COMPCAP_IDX 1
-#define NCCL_HOPPER_COMPCAP_IDX 2
-#define NCCL_BLACKWELL_COMPCAP_IDX 3
-#define NCCL_NUM_COMPCAPS 4
-
-#define NCCL_TUNING_SCALE_1NODE 0
-#define NCCL_TUNING_SCALE_2NODES 1
-#define NCCL_TUNING_SCALE_4NODES 2
-#define NCCL_NUM_TUNING_SCALES 3
 
 typedef struct {
   int nNvlDomains;                    // number of NVLink domains
@@ -67,15 +34,21 @@ typedef struct {
   int maxRanksPerNvlDomain;           // maximum ranks across all NVLink domains
 } ncclNvlDomainInfo_v5_t;
 
+#define NCCL_NUM_ALGORITHMS_V5 7 // Tree/Ring/CollNet*/PAT
+#define NCCL_NUM_PROTOCOLS_V5 3 // Simple/LL/LL128
+#define NCCL_NUM_HW_LINKS_V5 3
+#define NCCL_NUM_COMPCAPS_V5 4
+#define NCCL_NUM_TUNING_SCALES_V5 3
+
 typedef struct {
-  double baseLatencies [NCCL_NUM_ALGORITHMS][NCCL_NUM_PROTOCOLS];
-  double hwLatencies [NCCL_NUM_HW_LINKS][NCCL_NUM_ALGORITHMS][NCCL_NUM_PROTOCOLS];
+  double baseLatencies[NCCL_NUM_ALGORITHMS_V5][NCCL_NUM_PROTOCOLS_V5];
+  double hwLatencies[NCCL_NUM_HW_LINKS_V5][NCCL_NUM_ALGORITHMS_V5][NCCL_NUM_PROTOCOLS_V5];
 
-  double llMaxBws [NCCL_NUM_COMPCAPS][NCCL_NUM_TUNING_SCALES];
-  double perChMaxRingLL128Bws [NCCL_NUM_COMPCAPS][NCCL_NUM_TUNING_SCALES];
-  double perChMaxTreeLL128Bws [NCCL_NUM_COMPCAPS][NCCL_NUM_TUNING_SCALES];
-  double perChMaxTreeBws [NCCL_NUM_COMPCAPS][NCCL_NUM_TUNING_SCALES];
-
+  double llMaxBws[NCCL_NUM_COMPCAPS_V5][NCCL_NUM_TUNING_SCALES_V5];
+  double perChMaxRingLL128Bws[NCCL_NUM_COMPCAPS_V5][NCCL_NUM_TUNING_SCALES_V5];
+  double perChMaxTreeLL128Bws[NCCL_NUM_COMPCAPS_V5][NCCL_NUM_TUNING_SCALES_V5];
+  double perChMaxTreeBws[NCCL_NUM_COMPCAPS_V5][NCCL_NUM_TUNING_SCALES_V5];
+  double perChMaxNVLSTreeBws[NCCL_NUM_COMPCAPS_V5][NCCL_NUM_TUNING_SCALES_V5];
 
 } ncclTunerConstants_v5_t;
 
@@ -198,10 +171,254 @@ typedef struct {
                                int algo, int proto, int nChannels, size_t* chunkSize);
 } ncclTuner_v6_t;
 
-typedef ncclTuner_v6_t ncclTuner_t;
-typedef ncclNvlDomainInfo_v5_t ncclNvlDomainInfo_t;
-typedef ncclTunerConstants_v6_t ncclTunerConstants_t;
+// V6 constants and NVL domain info are the same as V5 - no minChunkSize table needed
+// Chunk size overrides are handled via the getChunkSize callback instead
+typedef ncclNvlDomainInfo_v5_t ncclNvlDomainInfo_v7_t;
 
-#define NCCL_TUNER_PLUGIN_SYMBOL "ncclTunerPlugin_v6"
+#define NCCL_NUM_COMPCAPS_V7 5
+
+typedef struct {
+  double baseLatencies[NCCL_NUM_ALGORITHMS_V5][NCCL_NUM_PROTOCOLS_V5];
+  double hwLatencies[NCCL_NUM_HW_LINKS_V5][NCCL_NUM_ALGORITHMS_V5][NCCL_NUM_PROTOCOLS_V5];
+
+  double llMaxBws[NCCL_NUM_COMPCAPS_V7][NCCL_NUM_TUNING_SCALES_V5];
+  double perChMaxRingLL128Bws[NCCL_NUM_COMPCAPS_V7][NCCL_NUM_TUNING_SCALES_V5];
+  double perChMaxTreeLL128Bws[NCCL_NUM_COMPCAPS_V7][NCCL_NUM_TUNING_SCALES_V5];
+  double perChMaxTreeBws[NCCL_NUM_COMPCAPS_V7][NCCL_NUM_TUNING_SCALES_V5];
+  double perChMaxNVLSTreeBws[NCCL_NUM_COMPCAPS_V7][NCCL_NUM_TUNING_SCALES_V5];
+
+} ncclTunerConstants_v7_t;
+
+// API to be implemented by external tuner
+typedef struct {
+  // Name of the tuner
+  const char* name;
+
+  // Initializes tuner states.
+  // Inputs:
+  //   - commId: communicator identifier
+  //   - nRanks: number of ranks in current communicator. Each communicator initialize its own tuner.
+  //   - nNodes: number of nodes in current communicator.
+  //   - logFunction: a logFunction can be useful to integrate logging together with NCCL core.
+  //   - nvlDomainInfo: NVL domain information struct
+  // Outputs:
+  //   - context: tuner context object
+  // Input/Output:
+  //   - constants: tuner constants
+  ncclResult_t (*init)(void** ctx, uint64_t commId, size_t nRanks, size_t nNodes, ncclDebugLogger_t logFunction,
+                       ncclNvlDomainInfo_v7_t* nvlDomainInfo, ncclTunerConstants_v7_t* constants);
+
+  // Gets info (algo, protocol, number of ctas and threads) for a given collective.
+  // Inputs:
+  //   - context: tuner context object
+  //   - collType: collective type , e.g., allreduce, allgather…
+  //   - nBytes: collective size in bytes
+  //   - numPipeOps: number of operations in the group
+  //   - numAlgo: number of algorithms in collCostTable
+  //   - numProto: number of protocols in collCostTable
+  //   - regBuff: can register user buffer
+  //
+  // Outputs:
+  //   - nChannels: number of channels (hence SMs) to be used.
+  //
+  // InOut:
+  //   - collCostTable: collective cost table, generated by NCCL core, containing algo|proto|time entries for collType.
+  //                    NCCL core sets ignored algo/proto cost table entries to -1.0 (NCCL_ALGO_PROTO_IGNORE).
+  //
+  // If getCollInfo() does not return ncclSuccess, NCCL will fall back to the
+  // default tuning for the given collective.
+  // Also, the plugin is allowed to not set any output, or set only the
+  // algorithm and protocol, but not only the algorithm or only the protocol.
+  // Unset fields will be set automatically by NCCL.
+  ncclResult_t (*getCollInfo)(void* context, ncclFunc_t collType, size_t nBytes, int numPipeOps, float** collCostTable,
+                              int numAlgo, int numProto, int regBuff, int* nChannels);
+
+  // Terminates the plugin and cleans up any resources that the plugin allocated.
+  // context: tuner context object
+  ncclResult_t (*finalize)(void* context);
+
+  // Allows the tuner plugin to override the chunk size computed by NCCL.
+  // This function is optional - if NULL, NCCL's computed chunk size is used.
+  // Inputs:
+  //   - context: tuner context object
+  //   - collType: collective type, e.g., allreduce, allgather...
+  //   - nBytes: collective size in bytes
+  //   - algo: selected algorithm (NCCL_ALGO_*)
+  //   - proto: selected protocol (NCCL_PROTO_*)
+  //   - nChannels: number of channels being used
+  // InOut:
+  //   - chunkSize: pointer to the chunk size computed by NCCL. The plugin can
+  //                read and modify this value. NCCL will clamp the result to
+  //                the maximum allowed chunk size based on buffer constraints.
+  ncclResult_t (*getChunkSize)(void* context, ncclFunc_t collType, size_t nBytes, int algo, int proto, int nChannels,
+                               size_t* chunkSize);
+} ncclTuner_v7_t;
+
+typedef ncclTunerConstants_v7_t ncclTunerConstants_v8_t;
+typedef ncclNvlDomainInfo_v7_t ncclNvlDomainInfo_v8_t;
+
+// Out-of-band (OOB) operations among the ranks of the communicator a tuner instance was initialized for.
+// They let the tuner instances of a communicator exchange rank-local data so that all ranks make the same tuning
+// decisions.
+//
+// - All operations are blocking and work on host memory. They return ncclSuccess, or an error when an argument is
+//   invalid, a peer fails, or the communicator is being aborted or destroyed.
+// - Collective operations (allgather, barrier, broadcast) run among a group of ranks: `ranks` lists the
+//   communicator ranks of the group, `nranks` is the group size and `rank` is the index of the caller in `ranks`.
+//   With ranks == NULL the group is the whole communicator, and rank/nranks must be the caller's communicator rank
+//   and size. Every rank of the group must make the same sequence of collective operations, with the same `size`.
+// - allgather works in place: the caller's `size` bytes are at allData + rank * size, and on return allData holds
+//   the nranks * size bytes of the group in group order.
+// - broadcast: `root` is an index in `ranks`.
+// - send/recv: `peer` is a communicator rank and `tag` must be in [0, 2^24). A recv matches a send from `peer` with
+//   the same tag and size.
+// - Operations on one context are executed one at a time, except send, which may run concurrently with the others.
+//   When several tuner threads use the context, every rank must issue its blocking operations in the same order to
+//   avoid deadlocks.
+#define NCCL_OOB_OPS_VERSION_V8 1
+
+typedef struct {
+  // Size of this struct and version of the operation table. Operations may be appended in later versions: check
+  // `size` before using a field past the ones known when the tuner was built.
+  size_t size;
+  unsigned int version;
+  // Always provided, never NULL.
+  ncclResult_t (*allgather)(void* context, const int* ranks, int rank, int nranks, void* allData, int size);
+  ncclResult_t (*send)(void* context, int peer, int tag, const void* data, int size);
+  ncclResult_t (*recv)(void* context, int peer, int tag, void* data, int size);
+  ncclResult_t (*barrier)(void* context, const int* ranks, int rank, int nranks, int tag);
+  ncclResult_t (*broadcast)(void* context, const int* ranks, int rank, int nranks, int root, void* data, int size);
+} ncclOobOps_v8_t;
+
+typedef struct {
+  const ncclOobOps_v8_t* ops;
+  // Opaque, passed as first argument to every operation. May be NULL.
+  void* context;
+} ncclOob_v8_t;
+
+// API to be implemented by external tuner
+typedef struct {
+  // Name of the tuner
+  const char* name;
+
+  // Initializes tuner states.
+  // Inputs:
+  //   - commId: communicator identifier
+  //   - rank: rank of this tuner instance in the communicator.
+  //   - nRanks: number of ranks in current communicator. Each communicator initialize its own tuner.
+  //   - nNodes: number of NVLink domains in current communicator: nodes, or MNNVL cliques when MNNVL is enabled.
+  //   - logFunction: a logFunction can be useful to integrate logging together with NCCL core.
+  //   - oob: OOB operations among the ranks of this communicator. They stay valid until finalize returns. The tuner
+  //          may invoke OOB operations:
+  //            - from init;
+  //            - from getCollInfo, when oobAllowed is nonzero;
+  //            - from threads it creates, between init and finalize. Before calling finalize, NCCL makes pending
+  //              and future OOB operations fail, so that such threads can be joined in finalize.
+  //          It must not invoke OOB operations from getChunkSize or finalize.
+  //          When one thread manages several ranks of a communicator, NCCL calls init, and getCollInfo with
+  //          oobAllowed set, concurrently for those ranks, so the blocking OOB collectives can complete.
+  //   - nvlDomainInfo: NVL domain information struct
+  // Outputs:
+  //   - context: tuner context object
+  // Input/Output:
+  //   - constants: tuner constants
+  ncclResult_t (*init)(void** ctx, uint64_t commId, size_t rank, size_t nRanks, size_t nNodes,
+                       ncclDebugLogger_t logFunction, const ncclOob_v8_t* oob, ncclNvlDomainInfo_v8_t* nvlDomainInfo,
+                       ncclTunerConstants_v8_t* constants);
+
+  // Gets info (algo, protocol, number of ctas and threads) for a given collective.
+  // Inputs:
+  //   - context: tuner context object
+  //   - collType: collective type , e.g., allreduce, allgather…
+  //   - nBytes: collective size in bytes
+  //   - numPipeOps: number of operations in the group
+  //   - numAlgo: number of algorithms in collCostTable
+  //   - numProto: number of protocols in collCostTable
+  //   - regBuff: can register user buffer
+  //   - oobAllowed: nonzero when every rank of the communicator makes this call, for the same operation and in
+  //                 the same order, so the tuner may invoke OOB collectives to agree on its decision. Zero
+  //                 otherwise, for example under ncclGroupSimulateEnd or when NCCL re-evaluates a decision
+  //                 locally.
+  //
+  // Outputs:
+  //   - nChannels: number of channels (hence SMs) to be used.
+  //
+  // InOut:
+  //   - collCostTable: collective cost table, generated by NCCL core, containing algo|proto|time entries for collType.
+  //                    NCCL core sets ignored algo/proto cost table entries to -1.0 (NCCL_ALGO_PROTO_IGNORE).
+  //
+  // If getCollInfo() does not return ncclSuccess, NCCL will fall back to the
+  // default tuning for the given collective.
+  // Also, the plugin is allowed to not set any output.
+  // Unset fields will be set automatically by NCCL.
+  ncclResult_t (*getCollInfo)(void* context, ncclFunc_t collType, size_t nBytes, int numPipeOps, float** collCostTable,
+                              int numAlgo, int numProto, int regBuff, int oobAllowed, int* nChannels);
+
+  // Terminates the plugin and cleans up any resources that the plugin allocated.
+  // context: tuner context object
+  ncclResult_t (*finalize)(void* context);
+
+  // Allows the tuner plugin to override the chunk size computed by NCCL.
+  // This function is optional - if NULL, NCCL's computed chunk size is used.
+  // NCCL may call it several times for one collective, so it must not invoke OOB operations.
+  // Inputs:
+  //   - context: tuner context object
+  //   - collType: collective type, e.g., allreduce, allgather...
+  //   - nBytes: collective size in bytes
+  //   - algo: selected algorithm (NCCL_ALGO_*)
+  //   - proto: selected protocol (NCCL_PROTO_*)
+  //   - nChannels: number of channels being used
+  // InOut:
+  //   - chunkSize: pointer to the chunk size computed by NCCL. The plugin can
+  //                read and modify this value. NCCL will clamp the result to
+  //                the maximum allowed chunk size based on buffer constraints.
+  ncclResult_t (*getChunkSize)(void* context, ncclFunc_t collType, size_t nBytes, int algo, int proto, int nChannels,
+                               size_t* chunkSize);
+} ncclTuner_v8_t;
+
+typedef ncclTuner_v8_t ncclTuner_t;
+typedef ncclTunerConstants_v8_t ncclTunerConstants_t;
+typedef ncclNvlDomainInfo_v8_t ncclNvlDomainInfo_t;
+typedef ncclOob_v8_t ncclOob_t;
+typedef ncclOobOps_v8_t ncclOobOps_t;
+
+#define NCCL_TUNER_PLUGIN_SYMBOL "ncclTunerPlugin_v8"
+#define NCCL_OOB_OPS_VERSION NCCL_OOB_OPS_VERSION_V8
+
+#define NCCL_ALGO_UNDEF -1
+#define NCCL_ALGO_TREE 0
+#define NCCL_ALGO_RING 1
+#define NCCL_ALGO_COLLNET_DIRECT 2
+#define NCCL_ALGO_COLLNET_CHAIN 3
+#define NCCL_ALGO_NVLS 4
+#define NCCL_ALGO_NVLS_TREE 5
+#define NCCL_ALGO_PAT 6
+#define NCCL_NUM_ALGORITHMS NCCL_NUM_ALGORITHMS_V5 // Tree/Ring/CollNet*/PAT
+
+#define NCCL_PROTO_UNDEF -1
+#define NCCL_PROTO_LL 0
+#define NCCL_PROTO_LL128 1
+#define NCCL_PROTO_SIMPLE 2
+#define NCCL_NUM_PROTOCOLS NCCL_NUM_PROTOCOLS_V5 // Simple/LL/LL128
+
+#define NCCL_TUNING_IGNORE -1.0
+#define NCCL_ALGO_PROTO_IGNORE NCCL_TUNING_IGNORE
+
+#define NCCL_HW_NVLINK 0
+#define NCCL_HW_PCI 1
+#define NCCL_HW_NET 2
+#define NCCL_NUM_HW_LINKS NCCL_NUM_HW_LINKS_V5
+
+#define NCCL_VOLTA_COMPCAP_IDX 0
+#define NCCL_AMPERE_COMPCAP_IDX 1
+#define NCCL_HOPPER_COMPCAP_IDX 2
+#define NCCL_BLACKWELL_COMPCAP_IDX 3
+#define NCCL_RUBIN_COMPCAP_IDX 4
+#define NCCL_NUM_COMPCAPS NCCL_NUM_COMPCAPS_V7
+
+#define NCCL_TUNING_SCALE_1NODE 0
+#define NCCL_TUNING_SCALE_2NODES 1
+#define NCCL_TUNING_SCALE_4NODES 2
+#define NCCL_NUM_TUNING_SCALES NCCL_NUM_TUNING_SCALES_V5
 
 #endif

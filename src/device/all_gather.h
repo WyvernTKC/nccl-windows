@@ -131,14 +131,14 @@ struct RunWorkColl<ncclFuncAllGather, T, RedOp, NCCL_ALGO_PAT, NCCL_PROTO_SIMPLE
     const int nGatherWorkers = NCCL_MAX_NTHREADS - nworkers - WARP_SIZE;
     struct ncclPatShmem* shmem = (struct ncclPatShmem*)ncclScratchForWarp(0);
     uint64_t pollCount = 0;
-    __syncthreads(); // Don't start using shared mem until everyone arrives
+    syncPatThreadsInCta(nthreads); // Don't start using shared mem until all PAT threads arrive
     for (int i = tid; i < NCCL_SHMEM_PAT_STEPS; i += nthreads) {
       shmem->patSteps[i].flags = 0;
       shmem->patSteps[i].step = -1;
     }
     if (tid == 0) shmem->localAccSize = 0;
     if (tid == 0) shmem->parallelFactor = 0;
-    __syncthreads();
+    syncPatThreadsInCta(nthreads);
 
     if (work->isOneRPN) {
       if (tid == nworkers) {
@@ -367,7 +367,7 @@ struct RunWorkColl<ncclFuncAllGather, T, RedOp, NCCL_ALGO_NVLS, NCCL_PROTO_SIMPL
           for (size_t elemOffset = 0; elemOffset < channelCount; elemOffset += chunkCount) {
             offset = gridOffset + elemOffset;
             nelem = min(chunkCount, channelCount - elemOffset);
-            prims.gather(offset, nvls->nHeads * count, nelem, count, -1, 0);
+            prims.gatherRemap(offset, nvls->nHeads * count, nelem, count, -1, 0, ncclShmem.comm.denseToUserRank);
           }
           // coverity[overrun-call] => Coverity think prims.index can be greater than 1
         } else if (tid < tidEndBcast) {

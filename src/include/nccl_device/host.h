@@ -9,6 +9,7 @@
 #define _NCCL_DEVICE_HOST_H_
 
 #include "impl/comm__types.h"
+#include "impl/rma__types.h"
 
 typedef struct ncclDevResourceRequirements {
   struct ncclDevResourceRequirements* next;
@@ -76,37 +77,57 @@ typedef struct ncclDevCommRequirements {
 
   int cftCaps; // Bitmask of ncclCftCap_t values
   int cftBarrierCount;
+
+  // List of ginCustomArrayCount world ranks to connect to. Only valid if ginConnectionType
+  // is NCCL_GIN_CONNECTION_CUSTOM_ARRAY. Both ranks of a pair must request the connection (peer j
+  // appearing in rank i's ginCustomArray requires peer i to appear in rank j's ginCustomArray).
+  int* ginCustomArray;
+  int ginCustomArrayCount;
+  ncclGinSpecialization_t ginSpecializations;
+  bool ginSmallSignalsRequired;
+
+  // Set to true if kernels using this devComm call ncclGin::multicast() (defaults to false).
+  // When false, the use of ncclGin::multicast() results in undefined behavior.
+  bool ginMulticastRequired;
+
+  bool _reserved; // Reserved. Last field marker.
 } ncclDevCommRequirements_t;
 
 // clang-format off: maintain hand-formatted code
-#define NCCL_DEV_COMM_REQUIREMENTS_INITIALIZER {                               \
-    sizeof(ncclDevCommRequirements_t),           /* size */                    \
-    NCCL_API_MAGIC,                              /* magic */                   \
-    NCCL_VERSION_CODE,                           /* version */                 \
-    NULL,                                        /* resourceRequirementsList*/ \
-    NULL,                                        /* teamRequirementsList */    \
-    false,                                       /* lsaMultimem */             \
-    0,                                           /* barrierCount */            \
-    0,                                           /* lsaBarrierCount */         \
-    0,                                           /* railGinBarrierCount */     \
-    0,                                           /* lsaLLA2ABlockCount */      \
-    0,                                           /* lsaLLA2ASlotCount */       \
-    false,                                       /* ginForceEnable */          \
-    4,                                           /* ginContextCount */         \
-    0,                                           /* ginSignalCount */          \
-    0,                                           /* ginCounterCount */         \
-    NCCL_GIN_CONNECTION_NONE,                    /* ginConnectionType */       \
-    false,                                       /* ginExclusiveContexts */    \
-    0,                                           /* ginQueueDepth */           \
-    NCCL_CONFIG_UNDEF_INT,                       /* ginTrafficClass */         \
-    0,                                           /* worldGinBarrierCount */    \
-    true,                                        /* ginStrongSignalsRequired */ \
-    true,                                        /* ginVaSignalsRequired */     \
-    1,                                           /* ginCustomStride      */     \
-    NCCL_GIN_TYPE_NONE,                          /* ginType */                  \
-    false,                                       /* useRuntimeVersion */        \
-    NCCL_CFT_NONE,                               /* cftCaps */                 \
-    0,                                           /* cftBarrierCount */         \
+#define NCCL_DEV_COMM_REQUIREMENTS_INITIALIZER {                                    \
+  offsetof(ncclDevCommRequirements_t, _reserved),     /* size */                    \
+  NCCL_API_MAGIC,                                     /* magic */                   \
+  NCCL_VERSION_CODE,                                  /* version */                 \
+  NULL,                                               /* resourceRequirementsList*/ \
+  NULL,                                               /* teamRequirementsList */    \
+  false,                                              /* lsaMultimem */             \
+  0,                                                  /* barrierCount */            \
+  0,                                                  /* lsaBarrierCount */         \
+  0,                                                  /* railGinBarrierCount */     \
+  0,                                                  /* lsaLLA2ABlockCount */      \
+  0,                                                  /* lsaLLA2ASlotCount */       \
+  false,                                              /* ginForceEnable */          \
+  4,                                                  /* ginContextCount */         \
+  0,                                                  /* ginSignalCount */          \
+  0,                                                  /* ginCounterCount */         \
+  NCCL_GIN_CONNECTION_NONE,                           /* ginConnectionType */       \
+  false,                                              /* ginExclusiveContexts */    \
+  0,                                                  /* ginQueueDepth */           \
+  NCCL_CONFIG_UNDEF_INT,                              /* ginTrafficClass */         \
+  0,                                                  /* worldGinBarrierCount */    \
+  true,                                               /* ginStrongSignalsRequired */ \
+  true,                                               /* ginVaSignalsRequired */     \
+  1,                                                  /* ginCustomStride      */     \
+  NCCL_GIN_TYPE_NONE,                                 /* ginType */                  \
+  false,                                              /* useRuntimeVersion */        \
+  NCCL_CFT_NONE,                                      /* cftCaps */                 \
+  0,                                                  /* cftBarrierCount */         \
+  NULL,                                               /* ginCustomArray */         \
+  0,                                                  /* ginCustomArrayCount */    \
+  NCCL_GIN_SPECIALIZATION_NONE,                       /* ginSpecializations */     \
+  false,                                              /* ginSmallSignalsRequired */ \
+  false,                                              /* ginMulticastRequired */    \
+  false,                                              /* _reserved */                 \
 }
 // clang-format on
 
@@ -151,6 +172,11 @@ NCCL_EXTERN_C ncclResult_t ncclCommQueryProperties(ncclComm_t comm, ncclCommProp
 NCCL_EXTERN_C ncclResult_t ncclDevCommCreate(ncclComm_t comm, ncclDevCommRequirements_t const* reqs,
                                              ncclDevComm_t* outDevComm);
 NCCL_EXTERN_C ncclResult_t ncclDevCommDestroy(ncclComm_t comm, ncclDevComm_t const* devComm);
+
+////////////////////////////////////////////////////////////////////////////////
+// Host RMA device handle API:
+
+NCCL_EXTERN_C ncclResult_t ncclCommGetRmaDevHandle(ncclComm_t comm, ncclRmaDevHandle_t* outHandle);
 
 ////////////////////////////////////////////////////////////////////////////////
 // Window API:

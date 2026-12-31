@@ -8,6 +8,7 @@
 #ifndef _NCCL_DEVICE_REDUCE_COPY_H_
 #define _NCCL_DEVICE_REDUCE_COPY_H_
 #include "core.h"
+#include "cft.h"
 #include "impl/reduce_copy__types.h"
 
 // Forward declarations for public API functions
@@ -95,6 +96,48 @@ NCCL_DEVICE_INLINE void ncclLsaCopy(Coop, T*, ncclWindow_t, size_t, IntCount, nc
 // 4.2d] LSA Copy (with window + offset + devComm)
 template <typename T, typename Coop, typename IntCount, int UNROLL = 4 * 16 / sizeof(T)>
 NCCL_DEVICE_INLINE void ncclLsaCopy(Coop, T*, ncclWindow_t, size_t, IntCount, ncclDevComm_t);
+
+// TMA Copy/Broadcast (1->N), sm100+ only
+// Each form takes the staging buffer pointer followed by its capacity in bytes.
+// Coop is Thread, Warp, or CTA.
+// 4.1T] LSA TMA Copy (lambda-based)
+template <typename T, typename Coop, typename DstLambda, typename IntCount>
+NCCL_DEVICE_INLINE void ncclLsaCopyTma(Coop, T*, DstLambda, int, IntCount, char*, int);
+
+// 4.2Ta] LSA TMA Copy (with ncclSymPtr + team)
+template <typename T, typename Coop, typename IntCount>
+NCCL_DEVICE_INLINE void ncclLsaCopyTma(Coop, T*, ncclSymPtr<T>, IntCount, ncclTeam, char*, int);
+
+// 4.2Tb] LSA TMA Copy (with ncclSymPtr + devComm)
+template <typename T, typename Coop, typename IntCount>
+NCCL_DEVICE_INLINE void ncclLsaCopyTma(Coop, T*, ncclSymPtr<T>, IntCount, ncclDevComm_t, char*, int);
+
+// 4.2Tc] LSA TMA Copy (with window + offset + team)
+template <typename T, typename Coop, typename IntCount>
+NCCL_DEVICE_INLINE void ncclLsaCopyTma(Coop, T*, ncclWindow_t, size_t, IntCount, ncclTeam, char*, int);
+
+// 4.2Td] LSA TMA Copy (with window + offset + devComm)
+template <typename T, typename Coop, typename IntCount>
+NCCL_DEVICE_INLINE void ncclLsaCopyTma(Coop, T*, ncclWindow_t, size_t, IntCount, ncclDevComm_t, char*, int);
+
+// CFT Copy/Broadcast (1-> N),(GMEM|SMEM->GMEM). Requires sm100+, CUDA 13.4+ and unicast loopback
+// (CU_DEVICE_ATTRIBUTE_LOGICAL_ENDPOINT_UNICAST_ACCESS_ON_OWNER_DEVICE_SUPPORTED != 0): the local rank is written with put.
+// A GMEM source is staged through the caller's shared-memory buffer, then pushed to each dst.
+// 4.1C] CFT Copy (lambda-based):
+//       dstLambda(i, tileByteOffset, &leId, &leOffset)                   -> ncclCft::put,
+//       dstLambda(i, tileByteOffset, &leId, &leOffset, &counterLeOffset) -> ncclCft::putCounted
+template <typename T, typename Coop, typename DstLambda, typename IntCount>
+NCCL_DEVICE_INLINE ncclResult_t ncclCftCopy(Coop, T*, DstLambda, int, IntCount, ncclCftSmem&, char*, int);
+
+// 4.2Ca] CFT Copy (with ncclSymPtr + team + devComm)
+template <typename T, typename Coop, typename IntCount>
+NCCL_DEVICE_INLINE ncclResult_t ncclCftCopy(Coop, T*, ncclSymPtr<T>, IntCount, ncclTeam, ncclDevComm const&,
+                                            ncclCftSmem&, char*, int);
+
+// 4.2Cc] CFT Copy (with window + offset + team + devComm)
+template <typename T, typename Coop, typename IntCount>
+NCCL_DEVICE_INLINE ncclResult_t ncclCftCopy(Coop, T*, ncclWindow_t, size_t, IntCount, ncclTeam, ncclDevComm const&,
+                                            ncclCftSmem&, char*, int);
 
 // 4.3a] Multimem Copy (with ncclSymPtr)
 template <typename T, typename Coop, typename IntCount, int UNROLL = 4 * 16 / sizeof(T)>

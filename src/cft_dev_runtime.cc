@@ -11,10 +11,80 @@
 #include "nccl_device/core.h"
 #include "device.h"
 #include "bootstrap.h"
+#include "transport.h"
 #include "argcheck.h"
 #include "param.h"
 
 NCCL_PARAM(CftEnable, "CFT_ENABLE", 1);
+NCCL_PARAM(CftUcTeamSize, "CFT_UC_TEAM_SIZE", 0);
+NCCL_PARAM(CftMcTeamSize, "CFT_MC_TEAM_SIZE", 0);
+
+ncclResult_t ncclGpuGetCliqueIds(CUdevice dev, uint32_t* unicastId, uint32_t* multicastId) {
+  *unicastId = UINT32_MAX;
+  *multicastId = UINT32_MAX;
+
+#if CUDA_VERSION >= 13040
+  if (CUPFN(cuDeviceGetCliqueCount) == nullptr || CUPFN(cuDeviceGetCliqueInfo) == nullptr) {
+    return ncclSuccess;
+  }
+
+  size_t count = 0;
+  CUresult cuRet = CUPFN(cuDeviceGetCliqueCount(&count, dev));
+  if (cuRet != CUDA_SUCCESS || count == 0) {
+    INFO(NCCL_INIT, "CUDA did not report clique information for device %d (cuDeviceGetCliqueCount returned %d)", dev,
+         cuRet);
+    return ncclSuccess;
+  }
+
+  ncclResult_t ret = ncclSuccess;
+  CUcliqueInfo* cliqueInfo = nullptr;
+  NCCLCHECKGOTO(ncclCalloc(&cliqueInfo, count), ret, exit);
+  cuRet = CUPFN(cuDeviceGetCliqueInfo(cliqueInfo, &count, dev));
+  if (cuRet != CUDA_SUCCESS) {
+    INFO(NCCL_INIT, "CUDA did not report clique information for device %d (cuDeviceGetCliqueInfo returned %d)", dev,
+         cuRet);
+    goto exit;
+  }
+  for (size_t i = 0; i < count; i++) {
+    if (cliqueInfo[i].type == CU_CLIQUE_TYPE_UNICAST_LOGICAL_ENDPOINT) *unicastId = cliqueInfo[i].id;
+    if (cliqueInfo[i].type == CU_CLIQUE_TYPE_MULTICAST_LOGICAL_ENDPOINT) *multicastId = cliqueInfo[i].id;
+  }
+
+exit:
+  free(cliqueInfo);
+  return ret;
+#endif
+
+  return ncclSuccess;
+}
+
+static int computeCftCliqueSize(struct ncclComm* comm, bool multicast) {
+  int size = 0;
+  int cliqueSize = 0;
+  const unsigned char zeroFabricId[NVML_GPU_FABRIC_UUID_LEN] = {};
+  const unsigned char* prevFabricId = zeroFabricId;
+  uint32_t prevCliqueId = UINT32_MAX;
+
+  // CUDA clique IDs are scoped to a fabric.
+  // Use both cliqueId and fabricId to determine the right CFT team.
+  for (int rank = 0; rank < comm->nRanks; rank++) {
+    const auto& peer = comm->peerInfo[rank];
+    const auto& fabricId = peer.fabricInfo.clusterUuid;
+    const uint32_t cliqueId = multicast ? peer.cftMulticastCliqueId : peer.cftUnicastCliqueId;
+    if (cliqueId == UINT32_MAX || peer.fabricInfo.state != NVML_GPU_FABRIC_STATE_COMPLETED ||
+        memcmp(fabricId, zeroFabricId, sizeof(fabricId)) == 0)
+      return 0;
+
+    if (cliqueId != prevCliqueId || memcmp(fabricId, prevFabricId, sizeof(fabricId)) != 0) {
+      size = gcd(size, cliqueSize);
+      cliqueSize = 0;
+      prevFabricId = fabricId;
+      prevCliqueId = cliqueId;
+    }
+    cliqueSize++;
+  }
+  return gcd(size, cliqueSize);
+}
 
 ncclResult_t ncclGpuCftSupport(struct ncclComm* comm, int* gpuCftSupport, bool* gpuCftMulticastSupport,
                                bool* gpuCftCountedSupport) {
@@ -48,25 +118,35 @@ ncclResult_t ncclGpuCftSupport(struct ncclComm* comm, int* gpuCftSupport, bool* 
   return ncclSuccess;
 }
 
-int computeCftSize(struct ncclComm* comm) {
-  if (comm->devrState.bigSize != 0) return comm->devrState.cftSize;
-  int res = 1;
-  if (comm->gpuCftSupport >= 13030) res = computeLsaSize(comm);
-  return res;
-}
+ncclResult_t computeCftSizes(struct ncclComm* comm, int* cftSize, int* cftMcSize) {
+  int lsaSize = computeLsaTeamSize(comm);
+  *cftSize = lsaSize;
+  *cftMcSize = lsaSize;
+  if (comm->gpuCftSupport >= 13040) {
+    int ucCliqueSize = computeCftCliqueSize(comm, /*multicast=*/false);
+    int mcCliqueSize = comm->gpuCftMulticastSupport ? computeCftCliqueSize(comm, /*multicast=*/true) : 1;
+    if (ucCliqueSize != 0 && mcCliqueSize != 0) {
+      if (ucCliqueSize % mcCliqueSize != 0) {
+        WARN("CUDA logical-endpoint clique sizes are incompatible with the CFT hierarchy: UC %d, MC %d", ucCliqueSize,
+             mcCliqueSize);
+        return ncclInternalError;
+      }
 
-int computeCftMcSize(struct ncclComm* comm) {
-  if (comm->devrState.bigSize != 0) return comm->devrState.cftMcSize;
-  int res = 1;
-  if (comm->gpuCftSupport >= 13030) res = computeLsaSize(comm);
-  return res;
+      *cftSize = ucCliqueSize;
+      *cftMcSize = mcCliqueSize;
+    } // else: fallback to the LSA sizes
+  }
+
+  if (ncclParamCftUcTeamSize() > 0) *cftSize = ncclParamCftUcTeamSize();
+  if (ncclParamCftMcTeamSize() > 0) *cftMcSize = ncclParamCftMcTeamSize();
+  return ncclSuccess;
 }
 
 ncclResult_t symBindTeamLe(struct ncclComm* comm, struct ncclDevrMemory* mem, ncclCftLeId le) {
   if (ncclDevrWinRegEnabled(mem->winFlags, ncclDevrRegisterCft) && le != NCCL_LE_ID_INVALID &&
       !mem->globalHasSysmemSegment) {
 #if CUDA_VERSION >= 13030
-    CUCHECK(cuLogicalEndpointBindAddr(le, (CUdevice)comm->cudaDev, mem->bigOffset, mem->primaryAddr, mem->lsaMinSize,
+    CUCHECK(cuLogicalEndpointBindAddr(le, (CUdevice)comm->cudaDev, mem->bigOffset, mem->primaryAddr, mem->cftMinSize,
                                       0));
 #endif
   }
@@ -77,7 +157,7 @@ ncclResult_t symUnbindTeamLe(struct ncclComm* comm, struct ncclDevrMemory* mem, 
   if (ncclDevrWinRegEnabled(mem->winFlags, ncclDevrRegisterCft) && le != NCCL_LE_ID_INVALID &&
       !mem->globalHasSysmemSegment) {
 #if CUDA_VERSION >= 13030
-    CUCHECKIGNORE(cuLogicalEndpointUnbind(le, (CUdevice)comm->cudaDev, mem->bigOffset, mem->lsaMinSize));
+    CUCHECKIGNORE(cuLogicalEndpointUnbind(le, (CUdevice)comm->cudaDev, mem->bigOffset, mem->cftMinSize));
 #endif
   }
   return ncclSuccess;
@@ -115,7 +195,7 @@ ncclResult_t symTeamObtainUcLe(struct ncclComm* comm, struct ncclDevrTeam* t, st
   ncclTeam_t flatTeam = ncclTeamCft(comm);
   int importedCount = 0, bindCount = 0, releaseCount = 0;
   // Counted LEs are limited to 256GB in size
-  const size_t leSize = counted ? std::min(size_t(256ULL << 30), devr->bigSize) : devr->bigSize;
+  const size_t leSize = counted ? std::min(ncclCftCountedMaxSize, devr->bigSize) : devr->bigSize;
   ncclCftLeId leUcSelf = NCCL_LE_ID_INVALID;
   CUlogicalEndpointFabricHandle* leUcHandles = nullptr;
   int* cftRankList = nullptr;
@@ -184,6 +264,7 @@ fail:
     importedCount--;
   }
   for (struct ncclDevrMemory* mem = devr->memHead; mem != nullptr && bindCount > 0; mem = mem->next) {
+    if ((bool)(mem->winFlags & NCCL_WIN_CFT_COUNTED) != counted) continue;
     NCCLCHECKIGNORE(symUnbindTeamLe(comm, mem, leUcSelf), ret);
     bindCount--;
   }
@@ -197,6 +278,10 @@ fail:
 
 ncclResult_t symTeamObtainMcLe(struct ncclComm* comm, struct ncclDevrTeam* t, struct ncclDevrState* devr,
                                bool* needBarrier, bool counted) {
+  if (!comm->gpuCftMulticastSupport) {
+    WARN("CFT multicast support requested, but not all ranks in the communicator support it.");
+    return ncclInvalidArgument;
+  }
   if (!comm->nvlsSupport) {
     WARN("CFT multicast support requested, but NVLS is disabled or unsupported.");
     return ncclInvalidArgument;
@@ -206,7 +291,7 @@ ncclResult_t symTeamObtainMcLe(struct ncclComm* comm, struct ncclDevrTeam* t, st
   ncclCftLeId mcLeIdBase = NCCL_LE_ID_INVALID;
   int bindCount = 0, releaseCount = 0;
   // Counted LEs are limited to 256GB in size
-  const size_t leSize = counted ? std::min(size_t(256ULL << 30), devr->bigSize) : devr->bigSize;
+  const size_t leSize = counted ? std::min(ncclCftCountedMaxSize, devr->bigSize) : devr->bigSize;
 
   CUlogicalEndpointProp prop = {};
   prop.type = CU_LOGICAL_ENDPOINT_TYPE_MULTICAST;
