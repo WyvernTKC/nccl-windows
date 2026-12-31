@@ -552,9 +552,27 @@ void ncclTuningCacheFree(struct ncclComm* comm) {
   comm->tuningCache = nullptr;
 }
 
+// Chooses a GenK kernel in peer pointer table mode only if its buffers exist, and otherwise chooses again without GenK.
+static ncclResult_t tuningComputeUsable(struct ncclTuningInput_t* const input, struct ncclTuningResult_t* const result) {
+  if (!input->comm->genkPeerTable) return tuningCompute(input, result);
+  struct ncclTuningInput_t const savedInput = *input;
+  struct ncclTuningResult_t const savedResult = *result;
+  NCCLCHECK(tuningCompute(input, result));
+  if (result->symKernelId != ncclSymkKernelId_Count && ((ncclGenkKernelMask() >> result->symKernelId) & 1) != 0 &&
+      !ncclGenkPeerTableReady(input->comm)) {
+    *input = savedInput;
+    *result = savedResult;
+    NCCLCHECK(tuningCompute(input, result));
+  }
+  return ncclSuccess;
+}
+
 ncclResult_t ncclTuningCompute(struct ncclTuningInput_t* const input, struct ncclTuningResult_t* const result) {
   struct ncclComm* comm = input->comm;
-  if (!comm->genkPeerTable || comm->tuner != nullptr) return tuningCompute(input, result);
+  // The cache stays in use if GenK turns out to be unavailable: nothing it holds by then is a GenK kernel.
+  if (comm->tuner != nullptr || (!comm->genkPeerTable && comm->tuningCache == nullptr)) {
+    return tuningComputeUsable(input, result);
+  }
   if (comm->tuningCache == nullptr) NCCLCHECK(ncclCalloc(&comm->tuningCache, 1));
   ncclTuningCache::Key key = {};
   memcpy(key.words, input, ncclTuningCache::inputBytes);
@@ -566,7 +584,7 @@ ncclResult_t ncclTuningCompute(struct ncclTuningInput_t* const input, struct ncc
     *result = entry.result;
     return ncclSuccess;
   }
-  NCCLCHECK(tuningCompute(input, result));
+  NCCLCHECK(tuningComputeUsable(input, result));
   entry.key = key;
   entry.result = *result;
   entry.used = true;

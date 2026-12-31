@@ -383,6 +383,7 @@ ncclSymkKernelMask ncclGenkEnabledMask(struct ncclComm* comm) {
 // NCCL_SYM_GENK_ENABLE=0, or when NCCL was built without GenK.
 static bool ncclGenkAvailable(struct ncclComm* comm) {
   if (ncclParamSymGenkEnable() == 0 || comm->minCompCap < (comm->genkPeerTable ? 70 : 90)) return false;
+  if (comm->genkUnavailable) return false;
   if (comm->nNodes > 1 && (!ncclSymGinKernelsEnabled(comm) || !ncclGenkGinAvailable(comm))) return false;
   return true;
 }

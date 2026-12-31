@@ -562,7 +562,11 @@ ncclResult_t ncclGenkInitEnd(struct ncclComm* comm);
 // and every rank gets a table of its peers' base pointers.
 bool ncclGenkMeshSupported(struct ncclComm* comm);
 bool ncclGenkPeerTableSupported(struct ncclComm* comm);
-ncclResult_t ncclGenkPeerTableInit(struct ncclComm* comm); // collective: exchanges the pointers over the bootstrap
+ncclResult_t ncclGenkPeerSharedCreate(struct ncclComm* comm); // by intra-process rank 0
+void ncclGenkWarmUp(struct ncclComm* comm);
+void ncclGenkPeerSharedFree(struct ncclComm* comm);
+// To be called before GenK is chosen in peer pointer table mode. If false, no rank of the communicator can ever use it.
+bool ncclGenkPeerTableReady(struct ncclComm* comm);
 ncclResult_t ncclSymkFinalize(struct ncclComm* comm);
 
 // Returns true if a symmetric kernel can run the collective. If kernelMask is not null, it receives those kernels.

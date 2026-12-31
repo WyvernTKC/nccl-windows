@@ -919,7 +919,8 @@ struct ncclComm {
   bool isAllDirectNvlink; // All GPUs are directly connected to each other through NVLink.
   int symmetricSupport;
   bool genkPeerTable; // GenK without symmetric memory, see ncclGenkPeerTableSupported()
-  bool genkPeerTableInitPending; // its buffers are to be set up by this group's register job
+  bool genkUnavailable; // there was no memory for the buffers of that mode
+  struct ncclGenkPeerShared* genkPeerShared; // only used if this is intraComm0
   struct ncclTuningCache* tuningCache; // results of ncclTuningCompute() in peer pointer table mode
   int gpuCftSupport;
   bool gpuCftMulticastSupport;

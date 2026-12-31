@@ -15,6 +15,8 @@
 #include "nccl_device/core.h"
 #include "nccl_device/utility.h"
 #include <algorithm>
+#include <mutex>
+#include <new>
 
 static ncclResult_t ncclGenkInitRingTopology(struct ncclComm* comm) {
   int const nChannels = comm->symkState.genkComm.nRingChannels;
@@ -27,8 +29,10 @@ static ncclResult_t ncclGenkInitRingTopology(struct ncclComm* comm) {
     genkRing.index = ring.index;
     genkRing.userRanks = comm->channels[c].devRingUserRanks;
   }
-  NCCLCHECK(ncclCudaCalloc(&comm->symkState.genkComm.rings, nChannels, comm->memManager));
-  ncclCommPushCudaFree(comm, comm->symkState.genkComm.rings);
+  if (comm->symkState.genkComm.rings == nullptr) {
+    NCCLCHECK(ncclCudaCalloc(&comm->symkState.genkComm.rings, nChannels, comm->memManager));
+    ncclCommPushCudaFree(comm, comm->symkState.genkComm.rings);
+  }
   NCCLCHECK(ncclCudaMemcpy(comm->symkState.genkComm.rings, rings, nChannels));
   return ncclSuccess;
 }
@@ -78,8 +82,10 @@ static ncclResult_t ncclGenkInitTreeTopology(struct ncclComm* comm) {
       }
     }
   }
-  NCCLCHECK(ncclCudaCalloc(&comm->symkState.genkComm.trees, nChannels, comm->memManager));
-  ncclCommPushCudaFree(comm, comm->symkState.genkComm.trees);
+  if (comm->symkState.genkComm.trees == nullptr) {
+    NCCLCHECK(ncclCudaCalloc(&comm->symkState.genkComm.trees, nChannels, comm->memManager));
+    ncclCommPushCudaFree(comm, comm->symkState.genkComm.trees);
+  }
   NCCLCHECK(ncclCudaMemcpy(comm->symkState.genkComm.trees, trees, nChannels));
   return ncclSuccess;
 }
@@ -287,17 +293,46 @@ bool ncclGenkMeshSupported(struct ncclComm* comm) {
   return comm->genkPeerTable && comm->nRanks == ncclGenkMeshRanks && ncclParamGenkMesh() != 0;
 }
 
-ncclResult_t ncclGenkPeerTableInit(struct ncclComm* comm) {
+// Every rank of a communicator in peer pointer table mode belongs to this process. The first one about to use GenK sets it
+// up for all of them, so that all get it or none does and they keep choosing the same kernels.
+struct ncclGenkPeerShared {
+  std::mutex mutex;
+  bool tried;
+  bool ready;
+  char* base[NCCL_GENK_PEER_TABLE_MAX]; // one allocation on each rank's GPU
+};
+
+ncclResult_t ncclGenkPeerSharedCreate(struct ncclComm* comm) {
+  comm->genkPeerShared = new (std::nothrow) ncclGenkPeerShared();
+  return comm->genkPeerShared != nullptr ? ncclSuccess : ncclSystemError;
+}
+
+static void genkPeerSharedFreeBuffers(struct ncclGenkPeerShared* shared) {
+  for (char*& base : shared->base) {
+    if (base != nullptr && cudaFree(base) != cudaSuccess) (void)cudaGetLastError();
+    base = nullptr;
+  }
+}
+
+void ncclGenkPeerSharedFree(struct ncclComm* comm) {
+  if (comm->genkPeerShared == nullptr) return;
+  genkPeerSharedFreeBuffers(comm->genkPeerShared);
+  delete comm->genkPeerShared;
+  comm->genkPeerShared = nullptr;
+}
+
 #if defined(GENK_PEER_TABLE)
+// Places the buffers that peers access and returns their size, which has to be the same on all ranks.
+static size_t genkPeerTableLayout(struct ncclComm* comm, int* nTreePairs) {
   struct ncclGenkDevComm* genk = &comm->symkState.genkComm;
   int const nChannels = std::min(comm->nChannels, comm->config.maxCTAs);
   // Tree buffers only if a Tree kernel can be chosen: they are about six times those of the Rings.
   ncclSymkKernelMask const treeMask = 1ull << ncclSymkKernelId_AllReduce_Tree_Simple |
                                       1ull << ncclSymkKernelId_AllReduce_Tree_LL |
                                       1ull << ncclSymkKernelId_AllReduce_Tree_LL128;
-  int const nTreePairs = (ncclGenkEnabledMask(comm) & treeMask) != 0 ?
-                           ncclGenkTreePairCount(nChannels, genk->nTreeChannels, genk->nTreeSearchChannels) :
-                           0;
+  *nTreePairs = (ncclGenkEnabledMask(comm) & treeMask) != 0 ?
+                  ncclGenkTreePairCount(nChannels, genk->nTreeChannels, genk->nTreeSearchChannels) :
+                  0;
   genk->nResourceChannels = nChannels;
 
   size_t bytes = 0;
@@ -306,7 +341,7 @@ ncclResult_t ncclGenkPeerTableInit(struct ncclComm* comm) {
     bytes = alignUp(offset + size, (size_t)4096);
     return (ncclDevResourceHandle)(offset / 128); // as ncclGetResourceBufferOffset()
   };
-  genk->connState = add((size_t)(nChannels * ncclGenkRingConnections + nTreePairs * ncclGenkTreeConnectionsPerPair) *
+  genk->connState = add((size_t)(nChannels * ncclGenkRingConnections + *nTreePairs * ncclGenkTreeConnectionsPerPair) *
                         sizeof(ncclFlowConnState));
   genk->ringBuffer = add((size_t)nChannels * ncclGenkRingSimpleChannelSize);
   genk->ringLLBuffer = add((size_t)nChannels * ncclGenkRingLLChannelWireBytes);
@@ -316,80 +351,166 @@ ncclResult_t ncclGenkPeerTableInit(struct ncclComm* comm) {
     genk->meshState = add((size_t)nChannels * ncclGenkMeshWarps * sizeof(struct ncclGenkMeshState));
     genk->meshBuffer = add((size_t)nChannels * ncclGenkMeshChannelSize);
   }
-  genk->treeBuffer = add((size_t)nTreePairs * ncclGenkTreeSimplePairSize);
-  genk->treeLLBuffer = add((size_t)nTreePairs * ncclGenkTreeLLPairWireBytes);
-  genk->treeLL128Buffer = add((size_t)nTreePairs * ncclGenkTreeLL128PairWireBytes);
+  genk->treeBuffer = add((size_t)*nTreePairs * ncclGenkTreeSimplePairSize);
+  genk->treeLLBuffer = add((size_t)*nTreePairs * ncclGenkTreeLLPairWireBytes);
+  genk->treeLL128Buffer = add((size_t)*nTreePairs * ncclGenkTreeLL128PairWireBytes);
+  return bytes;
+}
 
-  char* base = nullptr;
-  NCCLCHECK(ncclCudaCalloc(&base, bytes, comm->memManager));
-  ncclCommPushCudaFree(comm, base);
+// What only the rank itself reads. It shares the allocation of the buffers, so that nothing is left to allocate later.
+struct genkPeerTableLocal {
+  struct ncclWindow_vidmem window;
+  int peerDelta4G[NCCL_GENK_PEER_TABLE_MAX];
+  struct ncclGenkRing rings[MAXCHANNELS];
+  struct ncclGenkTree trees[MAXCHANNELS];
+};
 
-  // The window only serves as the tag of a resource pointer and to tell that every peer is reachable.
-  int* peerDelta4G = nullptr;
-  NCCLCHECK(ncclCudaCalloc(&peerDelta4G, comm->nRanks, comm->memManager));
-  ncclCommPushCudaFree(comm, peerDelta4G);
-  struct ncclWindow_vidmem win = {};
-  win.lsaRank = win.worldRank = comm->rank;
-  win.lsaPeerDelta4G = peerDelta4G;
-  struct ncclWindow_vidmem* winDev = nullptr;
-  NCCLCHECK(ncclCudaCalloc(&winDev, 1, comm->memManager));
-  ncclCommPushCudaFree(comm, winDev);
-  NCCLCHECK(ncclCudaMemcpy(winDev, &win, 1));
-
+static cudaError_t genkPeerTableAlloc(struct ncclComm* comm, size_t bytes, char** base) {
+  cudaError_t err = cudaSetDevice(comm->cudaDev);
+  if (err != cudaSuccess) return err;
   for (int r = 0; r < comm->nRanks; r++) {
     if (r == comm->rank) continue;
-    cudaError_t const err = cudaDeviceEnablePeerAccess(comm->peerInfo[r].cudaDev, 0);
-    if (err == cudaErrorPeerAccessAlreadyEnabled) {
+    err = cudaDeviceEnablePeerAccess(comm->peerInfo[r].cudaDev, 0);
+    if (err == cudaErrorPeerAccessAlreadyEnabled) (void)cudaGetLastError();
+    else if (err != cudaSuccess) return err;
+  }
+
+  // A side stream, so as not to interfere with graph capture.
+  cudaStream_t stream;
+  if ((err = cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking)) != cudaSuccess) return err;
+  err = cudaMalloc((void**)base, bytes + sizeof(genkPeerTableLocal));
+  if (err == cudaSuccess) {
+    // The window only serves as the tag of a resource pointer and to tell that every peer is reachable.
+    struct genkPeerTableLocal* local = (struct genkPeerTableLocal*)(*base + bytes);
+    struct ncclWindow_vidmem window = {};
+    window.lsaRank = window.worldRank = comm->rank;
+    window.lsaPeerDelta4G = local->peerDelta4G;
+    err = cudaMemsetAsync(*base, 0, bytes + sizeof(*local), stream);
+    if (err == cudaSuccess) err = cudaMemcpyAsync(&local->window, &window, sizeof(window), cudaMemcpyHostToDevice, stream);
+    cudaError_t const syncErr = cudaStreamSynchronize(stream);
+    if (err == cudaSuccess) err = syncErr;
+  } else {
+    *base = nullptr;
+  }
+  cudaError_t const destroyErr = cudaStreamDestroy(stream);
+  return err != cudaSuccess ? err : destroyErr;
+}
+
+static bool genkPeerTableSetUp(struct ncclComm* comm0, struct ncclGenkPeerShared* shared) {
+  int nTreePairs = 0;
+  size_t const bytes = genkPeerTableLayout(comm0, &nTreePairs);
+  for (struct ncclComm* comm = comm0->intraNext; comm != nullptr; comm = comm->intraNext) {
+    if (genkPeerTableLayout(comm, &nTreePairs) != bytes) {
+      INFO(NCCL_INIT, "GenK: ranks %d and %d need buffers of different size, using the other kernels", comm0->rank,
+           comm->rank);
+      return false;
+    }
+  }
+
+  for (struct ncclComm* comm = comm0; comm != nullptr; comm = comm->intraNext) {
+    cudaError_t const err = genkPeerTableAlloc(comm, bytes, &shared->base[comm->rank]);
+    if (err != cudaSuccess) {
       (void)cudaGetLastError();
-    } else if (err != cudaSuccess) {
-      WARN("GenK: GPU %d cannot access GPU %d: %s", comm->cudaDev, comm->peerInfo[r].cudaDev, cudaGetErrorString(err));
-      return ncclSystemError;
+      ATTN("GenK: no %zu MiB of buffers on GPU %d (%s), all ranks of this communicator use the other kernels",
+           (bytes >> 20) + 1, comm->cudaDev, cudaGetErrorString(err));
+      genkPeerSharedFreeBuffers(shared);
+      return false;
     }
   }
 
-  // The buffers are zeroed before any peer learns their address.
-  struct {
-    char* base;
-    size_t bytes;
-  } peers[NCCL_GENK_PEER_TABLE_MAX] = {};
-  peers[comm->rank].base = base;
-  peers[comm->rank].bytes = bytes;
-  NCCLCHECK(bootstrapAllGather(comm->bootstrap, peers, sizeof(peers[0])));
-
-  struct ncclDevComm* dev = &genk->devComm;
-  *dev = {};
-  dev->rank = dev->lsaRank = comm->rank;
-  dev->nRanks = dev->lsaSize = comm->nRanks;
-  dev->nRanks_rcp32 = dev->lsaSize_rcp32 = nccl::utility::idivRcp32((uint32_t)comm->nRanks);
-  dev->resourceWindow = winDev;
-  dev->abortFlag = comm->abortFlagDev;
-  for (int r = 0; r < comm->nRanks; r++) {
-    if (peers[r].bytes != bytes) {
-      WARN("GenK: rank %d has %zu bytes of buffers and rank %d %zu", comm->rank, bytes, r, peers[r].bytes);
-      return ncclInternalError;
-    }
-    dev->genkPeerBase[r] = peers[r].base;
+  // The buffers of all ranks are zeroed: publish them.
+  for (struct ncclComm* comm = comm0; comm != nullptr; comm = comm->intraNext) {
+    struct ncclGenkDevComm* genk = &comm->symkState.genkComm;
+    struct genkPeerTableLocal* local = (struct genkPeerTableLocal*)(shared->base[comm->rank] + bytes);
+    genk->rings = local->rings;
+    genk->trees = local->trees;
+    struct ncclDevComm* dev = &genk->devComm;
+    *dev = {};
+    dev->rank = dev->lsaRank = comm->rank;
+    dev->nRanks = dev->lsaSize = comm->nRanks;
+    dev->nRanks_rcp32 = dev->lsaSize_rcp32 = nccl::utility::idivRcp32((uint32_t)comm->nRanks);
+    dev->resourceWindow = &local->window;
+    dev->abortFlag = comm->abortFlagDev;
+    for (int r = 0; r < comm->nRanks; r++) dev->genkPeerBase[r] = shared->base[r];
+    INFO(NCCL_INIT, "GenK: rank %d: %d channels, %d tree pairs, %zu MiB of buffers, peer pointer table%s", comm->rank,
+         genk->nResourceChannels, nTreePairs, bytes >> 20, genk->meshBuffer != 0 ? ", one-hop AllReduce" : "");
   }
-  INFO(NCCL_INIT, "GenK: %d channels, %d tree pairs, %zu MiB of buffers, peer pointer table%s", nChannels, nTreePairs,
-       bytes >> 20, genk->meshBuffer != 0 ? ", one-hop AllReduce" : "");
+  return true;
+}
+#endif
+
+NCCL_PARAM(GenkWarmUp, "GENK_WARM_UP", 1);
+
+// Runs one of our kernels without any work. If all GPUs of a process are full before the first one runs, its launch fails
+// with cudaErrorLaunchOutOfResources, whichever kernel that is. This was seen on V100 with driver 573.96: about 270 MiB free
+// on four GPUs together were too little and 512 MiB enough, although the launch takes no memory that CUDA reports. Launches
+// of small kernels of other kinds do not help, but after one of ours all others work.
+void ncclGenkWarmUp(struct ncclComm* comm) {
+#if defined(GENK_PEER_TABLE)
+  if (ncclParamGenkWarmUp() == 0) return;
+  int const index = ncclGenkGetKernelIndex(ncclSymkKernelId_AllReduce_Ring_Simple, ncclDevSum, ncclFloat32);
+  void* const kernel = index >= 0 ? ncclGenkKernelList[index] : nullptr;
+  if (kernel == nullptr) return;
+  ncclGenkDevWorkArgs4K* launchArgs = (ncclGenkDevWorkArgs4K*)calloc(1, sizeof(ncclGenkDevWorkArgs4K)); // 0 channels
+  if (launchArgs == nullptr) return;
+  void* args[1] = {launchArgs};
+  cudaStream_t stream;
+  cudaError_t err = cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking);
+  if (err == cudaSuccess) {
+    err = cudaLaunchKernel(kernel, dim3(1, 1, 1), dim3(WARP_SIZE, 1, 1), args, 0, stream);
+    cudaError_t const syncErr = cudaStreamSynchronize(stream);
+    if (err == cudaSuccess) err = syncErr;
+    (void)cudaStreamDestroy(stream);
+  }
+  free(launchArgs);
+  if (err != cudaSuccess) {
+    // Only a precaution: go on without it.
+    (void)cudaGetLastError();
+    INFO(NCCL_INIT, "GenK: warm-up launch on GPU %d failed: %s", comm->cudaDev, cudaGetErrorString(err));
+  }
 #else
   (void)comm;
 #endif
-  return ncclSuccess;
+}
+
+bool ncclGenkPeerTableReady(struct ncclComm* comm) {
+#if defined(GENK_PEER_TABLE)
+  if (!comm->genkPeerTable) return false;
+  struct ncclGenkPeerShared* shared = comm->intraComm0->genkPeerShared;
+  bool ready = false;
+  if (shared != nullptr) {
+    std::lock_guard<std::mutex> lock(shared->mutex);
+    if (!shared->tried) {
+      shared->tried = true;
+      int device = comm->cudaDev;
+      if (cudaGetDevice(&device) != cudaSuccess) (void)cudaGetLastError();
+      cudaStreamCaptureMode mode = cudaStreamCaptureModeRelaxed;
+      bool const modeSet = cudaThreadExchangeStreamCaptureMode(&mode) == cudaSuccess;
+      shared->ready = genkPeerTableSetUp(comm->intraComm0, shared);
+      if (modeSet) (void)cudaThreadExchangeStreamCaptureMode(&mode);
+      if (cudaSetDevice(device) != cudaSuccess) (void)cudaGetLastError();
+    }
+    ready = shared->ready;
+  }
+  if (!ready) {
+    comm->genkPeerTable = false;
+    comm->genkUnavailable = true;
+  }
+  return ready;
+#else
+  (void)comm;
+  return false;
+#endif
 }
 
 ncclResult_t ncclGenkInitStart(struct ncclComm* comm, bool* needGenkDevComm) {
   if (comm->genkPeerTable) {
-    if (!comm->symkState.genkInitStarted) {
-      // The exchange needs every rank at once. One thread may prepare all of them in turn, then a job per rank does it.
-      if (needGenkDevComm) {
-        comm->genkPeerTableInitPending = true;
-        *needGenkDevComm = true;
-      } else {
-        NCCLCHECK(ncclGenkPeerTableInit(comm));
-      }
-      comm->symkState.genkInitStarted = true;
+    // Already set up: ncclTuningCompute() only returns a GenK kernel after ncclGenkPeerTableReady().
+    if (!ncclGenkPeerTableReady(comm)) {
+      WARN("GenK kernel chosen without buffers");
+      return ncclInternalError;
     }
+    comm->symkState.genkInitStarted = true;
     return ncclSuccess;
   }
   // Genk has its own device communicator and does not need Symk resources.

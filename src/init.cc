@@ -310,6 +310,7 @@ static ncclResult_t commFree(ncclComm_t comm) {
   delete comm->rawTaskQueue.bcastQueue;
   comm->rawTaskQueue.bcastQueue = nullptr;
   ncclTuningCacheFree(comm);
+  ncclGenkPeerSharedFree(comm);
 
   NCCLCHECK(ncclCeFinalize(comm));
   NCCLCHECK(ncclRmaCeFinalize(comm));
@@ -2013,6 +2014,8 @@ static ncclResult_t initTransportsRank(struct ncclComm* comm, struct ncclComm* p
   TRACE(NCCL_INIT, "rank %d nranks %d - CONNECTED %d RINGS AND TREES", rank, nranks, comm->nChannels);
 
   comm->genkPeerTable = ncclGenkPeerTableSupported(comm);
+  if (comm->genkPeerTable && comm->intraRank == 0) NCCLCHECKGOTO(ncclGenkPeerSharedCreate(comm), ret, fail);
+  ncclGenkWarmUp(comm); // helps the other kernels too
 
   // Initialize tuning subsystem
   NCCLCHECKGOTO(ncclTuningInit(comm), ret, fail);
