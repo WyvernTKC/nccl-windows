@@ -76,6 +76,12 @@ if(DEBUG)
     set(CMAKE_BUILD_TYPE "Debug")
 endif()
 
+# Without CUDA virtual memory (always the case on Windows, and for TCC GPUs before Hopper), GenK reaches the buffers of
+# its peers through a table of plain device pointers. This needs one process that drives all the GPUs.
+option(GENK_PEER_TABLE "Run GENK kernels without CUDA virtual memory, within one process" ${WIN32})
+if(SYM_GENK AND GENK_PEER_TABLE)
+    add_compile_definitions(GENK_PEER_TABLE=1)
+endif()
 if(SYM_GENK)
     add_compile_definitions(SYM_GENK=1)
 endif()

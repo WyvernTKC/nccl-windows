@@ -373,6 +373,8 @@ static bool ncclGenkUserMask(ncclSymkKernelMask* mask) {
 ncclSymkKernelMask ncclGenkEnabledMask(struct ncclComm* comm) {
   ncclSymkKernelMask genkUserEnableMask = 0;
   return ncclGenkUserMask(&genkUserEnableMask) ? genkUserEnableMask :
+         // The Tree buffers are large and Tree does not win on the GPUs that need the peer table.
+         comm->genkPeerTable                   ? kernelMask_GenkRing :
          ncclDevrIsOneLsaTeam(comm)            ? kernelMask_GenkDefault :
                                                  kernelMask_GenkDefaultGin;
 }
@@ -380,7 +382,7 @@ ncclSymkKernelMask ncclGenkEnabledMask(struct ncclComm* comm) {
 // True if the communicator can run GenK kernels. False when the hardware does not support GenK, when
 // NCCL_SYM_GENK_ENABLE=0, or when NCCL was built without GenK.
 static bool ncclGenkAvailable(struct ncclComm* comm) {
-  if (ncclParamSymGenkEnable() == 0 || comm->minCompCap < 90) return false;
+  if (ncclParamSymGenkEnable() == 0 || comm->minCompCap < (comm->genkPeerTable ? 70 : 90)) return false;
   if (comm->nNodes > 1 && (!ncclSymGinKernelsEnabled(comm) || !ncclGenkGinAvailable(comm))) return false;
   return true;
 }
@@ -866,7 +868,7 @@ ncclSymkKernelMask ncclSymkMask(struct ncclComm* comm, ncclFunc_t coll, int /*nc
   if (!ncclGenkAvailable(comm)) kmask &= ~kernelMask_Genk;
 
   bool const hasGin = ncclSymGinKernelsEnabled(comm);
-  bool const hasMultipleLsaTeams = comm->devrState.lsaTeamSize < comm->nRanks;
+  bool const hasMultipleLsaTeams = !comm->genkPeerTable && comm->devrState.lsaTeamSize < comm->nRanks;
   if (hasMultipleLsaTeams) {
     kmask &= kernelMask_GinCapable | kernelMask_A2A | kernelMask_AGCft;
     if (!hasGin) kmask &= ~(kernelMask_GinOnly | kernelMask_A2A);
@@ -885,8 +887,9 @@ ncclSymkKernelMask ncclSymkMask(struct ncclComm* comm, ncclFunc_t coll, int /*nc
 bool ncclSymkAvailable(struct ncclComm* comm, ncclFunc_t coll, int /*ncclDevRedOp_t*/ red, ncclDataType_t ty,
                        size_t nElts, bool symAligned16B, bool symInputAligned16B, ncclSymkKernelMask* kernelMask) {
   ncclSymkKernelMask kmask = 0;
-  if (comm->symmetricSupport && ncclSymkImplemented(coll, red, ty)) {
+  if ((comm->symmetricSupport || comm->genkPeerTable) && ncclSymkImplemented(coll, red, ty)) {
     kmask = ncclSymkMask(comm, coll, red, ty, nElts, symAligned16B, symInputAligned16B);
+    if (!comm->symmetricSupport) kmask &= kernelMask_Genk;
   }
   if (kernelMask != nullptr) *kernelMask = kmask;
   return kmask != 0;

@@ -485,7 +485,7 @@ ncclResult_t ncclPrepareTasks(struct ncclComm* comm, bool* algoNeedConnect, bool
   int fnOpTyIndices[ncclNumFuncs * ncclNumDevRedOps * ncclNumTypes];
   int fnOpTyCount = 0;
 
-  if (comm->symmetricSupport) {
+  if (comm->symmetricSupport || comm->genkPeerTable) {
     // As for ncclGetAlgoInfo() below, the tuner may synchronize unless simulating.
     NCCLCHECK(ncclMakeSymmetricTaskList(comm, task, &planner->collSymTaskQueue, &task, needGenkDevComm,
                                         /*tunerOobAllowed=*/simInfo == nullptr));

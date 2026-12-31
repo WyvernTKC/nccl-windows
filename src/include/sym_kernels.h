@@ -40,7 +40,7 @@ constexpr int ncclGenkTreeConnectionsPerPart = 3;
 constexpr int ncclGenkRingConnections = 1;
 // A complementary Tree pair shares two child entries and has one parent and one intra-node entry per tree.
 constexpr int ncclGenkTreeConnectionsPerPair = 2 + 2 * 2;
-static_assert(ncclGenkTreeConnectionsPerPair == ncclGenkTreeParts * ncclGenkTreeConnectionsPerPart);
+static_assert(ncclGenkTreeConnectionsPerPair == ncclGenkTreeParts * ncclGenkTreeConnectionsPerPart, "check");
 constexpr size_t ncclGenkTreeSimpleSliceBytes = 1 << 19;
 constexpr size_t ncclGenkTreeSimplePairSize =
   ncclGenkTreeSimpleSliceBytes * ncclGenkTreeFifoSlices * ncclGenkTreeConnectionsPerPair;
@@ -368,6 +368,18 @@ struct ncclGenkTree {
   int downGinIndices[2];
 };
 
+// Synchronization of one warp of the one-hop AllReduce, written by the peers; round persists across launches.
+constexpr int ncclGenkMeshWarps = 8;
+constexpr int ncclGenkMeshRanks = 4;
+constexpr size_t ncclGenkMeshMinBytes = 1280 << 10; // smaller AllReduces are faster with LL and LL128
+constexpr size_t ncclGenkMeshChannelSize = 4 << 20; // staging per channel
+struct alignas(128) ncclGenkMeshState {
+  uint64_t rs[8]; // rounds whose input pieces rank i has delivered
+  uint64_t ag[8]; // rounds whose results rank i has delivered
+  void* out[8];   // rank i's output buffer of the current work
+  uint64_t round;
+};
+
 // Device state for the general Ring/Tree kernels built on ncclFlowProcessor.
 struct ncclGenkDevComm {
   struct ncclDevComm devComm;
@@ -377,8 +389,8 @@ struct ncclGenkDevComm {
   ncclDevResourceHandle ginFlowBuffer;
   uint64_t ringGinChannelMask;
   uint64_t treeGinPairMask;
-  static_assert(ncclSymkMaxBlocks <= sizeof(ringGinChannelMask) * 8);
-  static_assert(ncclSymkMaxBlocks <= sizeof(treeGinPairMask) * 8);
+  static_assert(ncclSymkMaxBlocks <= sizeof(ringGinChannelMask) * 8, "check");
+  static_assert(ncclSymkMaxBlocks <= sizeof(treeGinPairMask) * 8, "check");
 #endif
   // Resources in devComm's window.
   ncclDevResourceHandle ringBuffer;
@@ -388,6 +400,8 @@ struct ncclGenkDevComm {
   ncclDevResourceHandle ringLL128Buffer;
   ncclDevResourceHandle treeLL128Buffer;
   ncclDevResourceHandle connState; // Ring states followed by Tree states.
+  ncclDevResourceHandle meshState; // ncclGenkMeshWarps ncclGenkMeshState per channel (peer pointer table mode)
+  ncclDevResourceHandle meshBuffer; // its staging; 0: no one-hop AllReduce
   // Profiler counters (host-pinned), indexed by channel id and per-channel entry.
   // workPhases holds per-phase timestamps published behind a fence.
   struct ncclDevProfiler* workStarted;
@@ -483,7 +497,7 @@ struct alignas(16) ncclSymkDevWorkArgs {
   uint64_t* cftCounters;
   size_t cftCounterOffset;
 };
-static_assert(MAXCHANNELS <= UINT16_MAX);
+static_assert(MAXCHANNELS <= UINT16_MAX, "check");
 
 struct alignas(16) ncclGenkDevWorkArgs {
   struct ncclGenkDevComm kcomm;
@@ -491,6 +505,7 @@ struct alignas(16) ncclGenkDevWorkArgs {
   int maxDynamicSmem;
   uint8_t profilerMode; // ncclDevProfilerMode bits; nonzero means profilerWorkCounters[nMaxChannels] follows
   int minChunkPayloadBytes;
+  bool outputPeerAccessible; // all outputs of this launch are device memory that the peers can store to
 };
 
 // Both kernel families use the same variable-length trailing data layout:
@@ -543,6 +558,11 @@ typedef enum {
 ncclResult_t ncclSymkInitOnce(struct ncclComm* comm);
 ncclResult_t ncclGenkInitStart(struct ncclComm* comm, bool* needGenkDevComm);
 ncclResult_t ncclGenkInitEnd(struct ncclComm* comm);
+// Without CUDA virtual memory GenK can still run within one process: its FIFOs and signals are plain device allocations
+// and every rank gets a table of its peers' base pointers.
+bool ncclGenkMeshSupported(struct ncclComm* comm);
+bool ncclGenkPeerTableSupported(struct ncclComm* comm);
+ncclResult_t ncclGenkPeerTableInit(struct ncclComm* comm); // collective: exchanges the pointers over the bootstrap
 ncclResult_t ncclSymkFinalize(struct ncclComm* comm);
 
 // Returns true if a symmetric kernel can run the collective. If kernelMask is not null, it receives those kernels.
@@ -646,7 +666,7 @@ constexpr int ncclSymkMultimemDeepBytePerChunk = ncclSymkGetBytesPerChunk(1, ncc
 
 // Spread concurrent MC operations across different addresses to avoid contention.
 constexpr int ncclSymkMcPerRankOffsetBytes = 32 * 1024 * 1024;
-static_assert(ncclSymkMcPerRankOffsetBytes % ncclSymkMultimemDeepBytePerChunk == 0);
+static_assert(ncclSymkMcPerRankOffsetBytes % ncclSymkMultimemDeepBytePerChunk == 0, "check");
 
 constexpr __host__ __device__ size_t ncclSymkMcStartOffset(unsigned rank, size_t bytes) {
   unsigned phase = rank ^ ((rank >> 1) & 1);

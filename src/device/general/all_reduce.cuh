@@ -9,6 +9,7 @@
 #include "nccl_device.h"
 #include "kernel.cuh"
 #include "genk.cuh"
+#include "all_reduce_mesh.cuh"
 #include <stdio.h>
 
 template <unsigned GinMask, ncclFlowProtocol Protocol, bool EnableProfiler, template <typename> typename Red,
@@ -149,6 +150,12 @@ __device__ __forceinline__ void ncclGenkRun_AllReduce_Ring_Flow(ncclGenkDevWorkA
 
 template <bool EnableProfiler, template <typename> typename Red, typename T>
 __device__ __forceinline__ void ncclGenkRun_AllReduce_Ring_Simple(ncclGenkDevWorkArgs const* args) {
+#if defined(GENK_PEER_TABLE)
+  if (args->kcomm.meshBuffer != 0) {
+    ncclGenkRun_AllReduce_Mesh<ncclGenkMeshRanks, Red, T>(args);
+    return;
+  }
+#endif
   ncclGenkRun_AllReduce_Ring_Flow<ncclFlowProtocolSimple, EnableProfiler, Red, T>(args);
 }
 

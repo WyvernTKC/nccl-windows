@@ -26,6 +26,7 @@ struct ncclDevCommWindowTable {
 #endif
 typedef struct ncclDevCommWindowTable* ncclDevCommWindowTable_t;
 
+#define NCCL_GENK_PEER_TABLE_MAX 8
 struct ncclDevComm {
   // Internal NCCL structure versioning metadata.  Do not modify.
   unsigned int magic;
@@ -78,6 +79,9 @@ struct ncclDevComm {
   ncclCftBarrierHandle_t cftMultimemBarrier;
 
   struct ncclDevAsyncError* asyncError; // Shared by all devComms of the communicator
+#ifdef GENK_PEER_TABLE
+  char* genkPeerBase[NCCL_GENK_PEER_TABLE_MAX]; // each rank's GenK buffers, as mapped on this GPU
+#endif
 };
 
 #endif // _NCCL_DEVICE_COMM__TYPES_H_

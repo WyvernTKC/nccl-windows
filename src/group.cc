@@ -388,6 +388,11 @@ static ncclResult_t groupRegisterSymmetric(struct ncclComm* comm) {
 
   CUDACHECKGOTO(cudaSetDevice(comm->cudaDev), ret, fail);
 
+  if (comm->genkPeerTableInitPending) {
+    comm->genkPeerTableInitPending = false;
+    NCCLCHECKGOTO(ncclGenkPeerTableInit(comm), ret, fail);
+  }
+
   while (!ncclIntruQueueEmpty(&comm->devrState.regTaskQueue)) {
     struct ncclDevrRegTask* task = ncclIntruQueueDequeue(&comm->devrState.regTaskQueue);
     NCCLCHECKGOTO(ncclDevrWindowRegisterInGroup(comm, task->userPtr, task->userSize, task->winFlags, task->outWinDev),

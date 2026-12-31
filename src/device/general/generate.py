@@ -169,7 +169,7 @@ def prototype(k):
 
 
 def kernel(**kw):
-  return Rec(arch=900, **kw)
+  return Rec(arch=700, **kw)
 
 
 def instantiate(k, profile, lsa=False):

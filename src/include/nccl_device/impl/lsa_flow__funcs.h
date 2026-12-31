@@ -17,6 +17,9 @@
 #ifdef __CUDACC__
 template <typename T>
 NCCL_DEVICE_INLINE T* ncclLsaFlowLocalPtr(ncclDevComm const& comm, ncclSymPtr<T> ptr) {
+#ifdef GENK_PEER_TABLE
+  if (ptr.window == comm.resourceWindow) return (T*)(comm.genkPeerBase[comm.lsaRank] + ptr.offset);
+#endif
   if (ptr.window == comm.resourceWindow) {
     char* const base = (char*)comm.resourceWindow_inlined.lsaFlatBase;
     uint32_t const stride4G = comm.resourceWindow_inlined.stride4G;
@@ -28,6 +31,10 @@ NCCL_DEVICE_INLINE T* ncclLsaFlowLocalPtr(ncclDevComm const& comm, ncclSymPtr<T>
 template <typename T>
 NCCL_DEVICE_INLINE T* ncclLsaFlowPeerPtr(ncclDevComm const& comm, ncclSymPtr<T> ptr, int peer) {
   int const lsaPeer = peer - (comm.rank - comm.lsaRank);
+#ifdef GENK_PEER_TABLE
+  if (ptr.window == comm.resourceWindow && (unsigned)lsaPeer < (unsigned)comm.lsaSize)
+    return (T*)(comm.genkPeerBase[lsaPeer] + ptr.offset);
+#endif
   if (ptr.window == comm.resourceWindow && (unsigned)lsaPeer < (unsigned)comm.lsaSize) {
     char* const base = (char*)comm.resourceWindow_inlined.lsaFlatBase;
     uint32_t const stride4G = comm.resourceWindow_inlined.stride4G;

@@ -7,8 +7,11 @@
 
 #include "sym_kernels.h"
 #include "alloc.h"
+#include "bootstrap.h"
 #include "comm.h"
 #include "device.h"
+#include "transport.h"
+#include "param.h"
 #include "nccl_device/core.h"
 #include "nccl_device/utility.h"
 #include <algorithm>
@@ -254,7 +257,141 @@ exit:
   return ret;
 }
 
+int64_t ncclParamSymGenkEnable();
+
+// One-hop AllReduce for large messages in peer pointer table mode, instead of Ring/Simple.
+// 0: off, 1: on, and to test the path for outputs that peers cannot store to: 2: stage all results, 3: on odd ranks only.
+NCCL_PARAM(GenkMesh, "GENK_MESH", 1);
+
+bool ncclGenkPeerTableSupported(struct ncclComm* comm) {
+#if defined(GENK_PEER_TABLE)
+  if (ncclParamSymGenkEnable() == 0 || ncclCuMemEnable()) return false;
+  if (comm->nNodes != 1 || comm->nRanks < 2 || comm->nRanks > NCCL_GENK_PEER_TABLE_MAX) return false;
+  if (comm->minCompCap < 70 || !comm->isAllDirectP2p) return false;
+  struct ncclPeerInfo const* self = comm->peerInfo + comm->rank;
+  for (int r = 0; r < comm->nRanks; r++) {
+    struct ncclPeerInfo const* peer = comm->peerInfo + r;
+    if (peer->hostHash != self->hostHash || peer->pidHash != self->pidHash) return false;
+    for (int q = 0; q < r; q++) {
+      if (comm->peerInfo[q].cudaDev == peer->cudaDev) return false;
+    }
+  }
+  return true;
+#else
+  (void)comm;
+  return false;
+#endif
+}
+
+bool ncclGenkMeshSupported(struct ncclComm* comm) {
+  return comm->genkPeerTable && comm->nRanks == ncclGenkMeshRanks && ncclParamGenkMesh() != 0;
+}
+
+ncclResult_t ncclGenkPeerTableInit(struct ncclComm* comm) {
+#if defined(GENK_PEER_TABLE)
+  struct ncclGenkDevComm* genk = &comm->symkState.genkComm;
+  int const nChannels = std::min(comm->nChannels, comm->config.maxCTAs);
+  // Tree buffers only if a Tree kernel can be chosen: they are about six times those of the Rings.
+  ncclSymkKernelMask const treeMask = 1ull << ncclSymkKernelId_AllReduce_Tree_Simple |
+                                      1ull << ncclSymkKernelId_AllReduce_Tree_LL |
+                                      1ull << ncclSymkKernelId_AllReduce_Tree_LL128;
+  int const nTreePairs = (ncclGenkEnabledMask(comm) & treeMask) != 0 ?
+                           ncclGenkTreePairCount(nChannels, genk->nTreeChannels, genk->nTreeSearchChannels) :
+                           0;
+  genk->nResourceChannels = nChannels;
+
+  size_t bytes = 0;
+  auto add = [&](size_t size) {
+    size_t const offset = bytes;
+    bytes = alignUp(offset + size, (size_t)4096);
+    return (ncclDevResourceHandle)(offset / 128); // as ncclGetResourceBufferOffset()
+  };
+  genk->connState = add((size_t)(nChannels * ncclGenkRingConnections + nTreePairs * ncclGenkTreeConnectionsPerPair) *
+                        sizeof(ncclFlowConnState));
+  genk->ringBuffer = add((size_t)nChannels * ncclGenkRingSimpleChannelSize);
+  genk->ringLLBuffer = add((size_t)nChannels * ncclGenkRingLLChannelWireBytes);
+  genk->ringLL128Buffer = add((size_t)nChannels * ncclGenkRingLL128ChannelWireBytes);
+  genk->meshState = genk->meshBuffer = 0; // offset 0 is connState
+  if (ncclGenkMeshSupported(comm)) {
+    genk->meshState = add((size_t)nChannels * ncclGenkMeshWarps * sizeof(struct ncclGenkMeshState));
+    genk->meshBuffer = add((size_t)nChannels * ncclGenkMeshChannelSize);
+  }
+  genk->treeBuffer = add((size_t)nTreePairs * ncclGenkTreeSimplePairSize);
+  genk->treeLLBuffer = add((size_t)nTreePairs * ncclGenkTreeLLPairWireBytes);
+  genk->treeLL128Buffer = add((size_t)nTreePairs * ncclGenkTreeLL128PairWireBytes);
+
+  char* base = nullptr;
+  NCCLCHECK(ncclCudaCalloc(&base, bytes, comm->memManager));
+  ncclCommPushCudaFree(comm, base);
+
+  // The window only serves as the tag of a resource pointer and to tell that every peer is reachable.
+  int* peerDelta4G = nullptr;
+  NCCLCHECK(ncclCudaCalloc(&peerDelta4G, comm->nRanks, comm->memManager));
+  ncclCommPushCudaFree(comm, peerDelta4G);
+  struct ncclWindow_vidmem win = {};
+  win.lsaRank = win.worldRank = comm->rank;
+  win.lsaPeerDelta4G = peerDelta4G;
+  struct ncclWindow_vidmem* winDev = nullptr;
+  NCCLCHECK(ncclCudaCalloc(&winDev, 1, comm->memManager));
+  ncclCommPushCudaFree(comm, winDev);
+  NCCLCHECK(ncclCudaMemcpy(winDev, &win, 1));
+
+  for (int r = 0; r < comm->nRanks; r++) {
+    if (r == comm->rank) continue;
+    cudaError_t const err = cudaDeviceEnablePeerAccess(comm->peerInfo[r].cudaDev, 0);
+    if (err == cudaErrorPeerAccessAlreadyEnabled) {
+      (void)cudaGetLastError();
+    } else if (err != cudaSuccess) {
+      WARN("GenK: GPU %d cannot access GPU %d: %s", comm->cudaDev, comm->peerInfo[r].cudaDev, cudaGetErrorString(err));
+      return ncclSystemError;
+    }
+  }
+
+  // The buffers are zeroed before any peer learns their address.
+  struct {
+    char* base;
+    size_t bytes;
+  } peers[NCCL_GENK_PEER_TABLE_MAX] = {};
+  peers[comm->rank].base = base;
+  peers[comm->rank].bytes = bytes;
+  NCCLCHECK(bootstrapAllGather(comm->bootstrap, peers, sizeof(peers[0])));
+
+  struct ncclDevComm* dev = &genk->devComm;
+  *dev = {};
+  dev->rank = dev->lsaRank = comm->rank;
+  dev->nRanks = dev->lsaSize = comm->nRanks;
+  dev->nRanks_rcp32 = dev->lsaSize_rcp32 = nccl::utility::idivRcp32((uint32_t)comm->nRanks);
+  dev->resourceWindow = winDev;
+  dev->abortFlag = comm->abortFlagDev;
+  for (int r = 0; r < comm->nRanks; r++) {
+    if (peers[r].bytes != bytes) {
+      WARN("GenK: rank %d has %zu bytes of buffers and rank %d %zu", comm->rank, bytes, r, peers[r].bytes);
+      return ncclInternalError;
+    }
+    dev->genkPeerBase[r] = peers[r].base;
+  }
+  INFO(NCCL_INIT, "GenK: %d channels, %d tree pairs, %zu MiB of buffers, peer pointer table%s", nChannels, nTreePairs,
+       bytes >> 20, genk->meshBuffer != 0 ? ", one-hop AllReduce" : "");
+#else
+  (void)comm;
+#endif
+  return ncclSuccess;
+}
+
 ncclResult_t ncclGenkInitStart(struct ncclComm* comm, bool* needGenkDevComm) {
+  if (comm->genkPeerTable) {
+    if (!comm->symkState.genkInitStarted) {
+      // The exchange needs every rank at once. One thread may prepare all of them in turn, then a job per rank does it.
+      if (needGenkDevComm) {
+        comm->genkPeerTableInitPending = true;
+        *needGenkDevComm = true;
+      } else {
+        NCCLCHECK(ncclGenkPeerTableInit(comm));
+      }
+      comm->symkState.genkInitStarted = true;
+    }
+    return ncclSuccess;
+  }
   // Genk has its own device communicator and does not need Symk resources.
   NCCLCHECK(ncclDevrInitOnce(comm));
 

@@ -309,6 +309,7 @@ static ncclResult_t commFree(ncclComm_t comm) {
 
   delete comm->rawTaskQueue.bcastQueue;
   comm->rawTaskQueue.bcastQueue = nullptr;
+  ncclTuningCacheFree(comm);
 
   NCCLCHECK(ncclCeFinalize(comm));
   NCCLCHECK(ncclRmaCeFinalize(comm));
@@ -2010,6 +2011,8 @@ static ncclResult_t initTransportsRank(struct ncclComm* comm, struct ncclComm* p
   comm->graphs[NCCL_ALGO_NVLS_TREE] = *graphs[NCCL_ALGO_NVLS_TREE];
 
   TRACE(NCCL_INIT, "rank %d nranks %d - CONNECTED %d RINGS AND TREES", rank, nranks, comm->nChannels);
+
+  comm->genkPeerTable = ncclGenkPeerTableSupported(comm);
 
   // Initialize tuning subsystem
   NCCLCHECKGOTO(ncclTuningInit(comm), ret, fail);

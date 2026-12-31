@@ -65,6 +65,8 @@ void convertSymTaskDevOp(struct ncclComm* comm, struct ncclTaskColl* task) {
   }
 }
 
+int64_t ncclParamGenkMesh();
+
 static bool symTaskHasForcedTuning(struct ncclComm* comm, ncclFunc_t func) {
   int tuningFunc = ncclTuningFuncIndex(func);
   return tuningFunc >= 0 && comm->tuningContext.forced[tuningFunc];
@@ -94,9 +96,24 @@ static ncclResult_t setLaunchArgs(struct ncclComm* comm, struct ncclTaskColl* ta
                                   task->count * ncclTypeSize(task->datatype), args);
 }
 
-static ncclResult_t setLaunchArgs(struct ncclComm* /*comm*/, struct ncclTaskColl* task,
+static ncclResult_t setLaunchArgs(struct ncclComm* comm, struct ncclTaskColl* task,
                                   struct ncclGenkDevWorkArgs* args) {
   args->minChunkPayloadBytes = task->minChunkPayloadBytes;
+  // Peers may store to an output if it is ordinary device memory of this GPU: the peer pointer table enabled access to
+  // all of it. (CU_POINTER_ATTRIBUTE_ACCESS_FLAGS is no test for that; it reports access before it is enabled.)
+  args->outputPeerAccessible = false;
+  if (comm->genkPeerTable && task->devFuncId == ncclSymkKernelId_AllReduce_Ring_Simple) {
+    int64_t const mode = ncclParamGenkMesh();
+    args->outputPeerAccessible = mode != 2 && !(mode == 3 && (comm->rank & 1));
+    for (struct ncclTaskColl* t = task; t != nullptr; t = t->isSymLast ? nullptr : t->next) {
+      cudaPointerAttributes attr = {};
+      if (cudaPointerGetAttributes(&attr, t->recvbuff) != cudaSuccess) {
+        (void)cudaGetLastError();
+        attr.type = cudaMemoryTypeUnregistered;
+      }
+      if (attr.type != cudaMemoryTypeDevice || attr.device != comm->cudaDev) args->outputPeerAccessible = false;
+    }
+  }
   return ncclSuccess;
 }
 
@@ -113,7 +130,7 @@ ncclResult_t ncclMakeSymmetricTaskList(struct ncclComm* comm, struct ncclTaskCol
 
   memset(tasksSymByFnOpTy, 0, sizeof(tasksSymByFnOpTy));
   *remainTasksHead = nullptr;
-  if (task) {
+  if (task && !comm->genkPeerTable) {
     NCCLCHECK(ncclDevrInitOnce(comm));
   }
   while (task != nullptr) {

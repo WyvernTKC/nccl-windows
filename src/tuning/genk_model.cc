@@ -12,6 +12,7 @@
 #include "sym_kernels.h"
 
 #include <algorithm>
+#include <cmath>
 
 static constexpr int genkMinChunkPayloadBytes[][NCCL_NUM_PROTOCOLS] = {
   {4 << 10, 8 << 10, 16 << 10}, // Tree {LL, LL128, Simple}
@@ -147,6 +148,16 @@ ncclResult_t ncclTuningGenkModelSim(struct ncclTuningInput_t* const inputs, stru
   int protocol;
   NCCLCHECK(ncclGenkGetAlgorithmProtocol((enum ncclSymkKernelId)tuning->symKernelId, &algorithm, &protocol));
 
+  // The one-hop AllReduce takes the place of Ring/Simple. The Ring cost model does not describe it, so it is chosen by size.
+  bool const meshInUse = inputs->func == ncclFuncAllReduce && ncclGenkMeshSupported(inputs->comm) &&
+                         ((ncclTuningGenkEnabledMask(inputs->comm, inputs->func) >>
+                           ncclSymkKernelId_AllReduce_Ring_Simple) & 1) != 0;
+  if (meshInUse && inputs->nBytes >= ncclGenkMeshMinBytes &&
+      tuning->symKernelId != ncclSymkKernelId_AllReduce_Ring_Simple) {
+    tuning->valid = 0;
+    return ncclSuccess;
+  }
+
   struct ncclTuningResult_t generalTuning = *tuning;
   generalTuning.algo = algorithm;
   generalTuning.proto = protocol;
@@ -156,6 +167,20 @@ ncclResult_t ncclTuningGenkModelSim(struct ncclTuningInput_t* const inputs, stru
     tuning->valid = 0;
     tuning->timeUs = generalTuning.timeUs;
     return ncclSuccess;
+  }
+
+  if (meshInUse && inputs->nBytes >= ncclGenkMeshMinBytes) {
+    // Measured faster than every Ring protocol at these sizes: never lose to the legacy ones on the Ring/Simple estimate.
+    for (int p : {NCCL_PROTO_LL, NCCL_PROTO_LL128}) {
+      struct ncclTuningResult_t other = *tuning;
+      other.algo = NCCL_ALGO_RING;
+      other.proto = p;
+      other.symKernelId = ncclSymkKernelId_Count;
+      NCCLCHECK(ncclTuningCostModelSimGeneral(inputs, &other));
+      if (other.valid && std::isfinite(other.timeUs) && other.timeUs > 0) {
+        generalTuning.timeUs = std::min(generalTuning.timeUs, other.timeUs);
+      }
+    }
   }
 
   // The platform model may tune Legacy channels while estimating time. GenK owns

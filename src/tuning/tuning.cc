@@ -486,7 +486,7 @@ exit:
   automatic menu so a hard failure still surfaces, then fail only when the caller forced the
   selection, and fall back otherwise.
 */
-ncclResult_t ncclTuningCompute(struct ncclTuningInput_t* const input, struct ncclTuningResult_t* const result) {
+static ncclResult_t tuningCompute(struct ncclTuningInput_t* const input, struct ncclTuningResult_t* const result) {
   int tuningFunc = ncclTuningFuncIndex(input->func);
   if (tuningFunc >= 0 && input->comm->tuningContext.symKernelForced[tuningFunc]) {
     struct ncclTuningInput_t forced = *input;
@@ -529,6 +529,47 @@ ncclResult_t ncclTuningCompute(struct ncclTuningInput_t* const input, struct ncc
   }
   INFO(NCCL_TUNING, "algSelection: selected set unavailable for %s; falling back to automatic selection",
        ncclFuncToString(input->func));
+  return ncclSuccess;
+}
+
+// Without a tuner plugin the outcome depends only on the request and on what is fixed when the communicator is created,
+// but evaluating every model takes about half of the CPU time of a small collective. Remember recent outcomes.
+struct ncclTuningCache {
+  static constexpr int nEntries = 64;
+  static constexpr size_t inputBytes = offsetof(struct ncclTuningInput_t, tuningConstants); // these are an output
+  struct Key {
+    uint64_t words[(inputBytes + sizeof(struct ncclTuningResult_t) + 7) / 8]; // the result is read as well as written
+  };
+  struct Entry {
+    bool used;
+    Key key;
+    struct ncclTuningResult_t result;
+  } entries[nEntries];
+};
+
+void ncclTuningCacheFree(struct ncclComm* comm) {
+  free(comm->tuningCache);
+  comm->tuningCache = nullptr;
+}
+
+ncclResult_t ncclTuningCompute(struct ncclTuningInput_t* const input, struct ncclTuningResult_t* const result) {
+  struct ncclComm* comm = input->comm;
+  if (!comm->genkPeerTable || comm->tuner != nullptr) return tuningCompute(input, result);
+  if (comm->tuningCache == nullptr) NCCLCHECK(ncclCalloc(&comm->tuningCache, 1));
+  ncclTuningCache::Key key = {};
+  memcpy(key.words, input, ncclTuningCache::inputBytes);
+  memcpy((char*)key.words + ncclTuningCache::inputBytes, result, sizeof(*result));
+  uint64_t hash = 14695981039346656037ull;
+  for (uint64_t w : key.words) hash = (hash ^ w) * 1099511628211ull;
+  ncclTuningCache::Entry& entry = comm->tuningCache->entries[(hash ^ (hash >> 32)) % ncclTuningCache::nEntries];
+  if (entry.used && memcmp(&entry.key, &key, sizeof(key)) == 0) {
+    *result = entry.result;
+    return ncclSuccess;
+  }
+  NCCLCHECK(tuningCompute(input, result));
+  entry.key = key;
+  entry.result = *result;
+  entry.used = true;
   return ncclSuccess;
 }
 

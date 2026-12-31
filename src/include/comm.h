@@ -918,6 +918,9 @@ struct ncclComm {
   bool isAllCudaP2p; // Raw CUDA capability (for local ranks only).
   bool isAllDirectNvlink; // All GPUs are directly connected to each other through NVLink.
   int symmetricSupport;
+  bool genkPeerTable; // GenK without symmetric memory, see ncclGenkPeerTableSupported()
+  bool genkPeerTableInitPending; // its buffers are to be set up by this group's register job
+  struct ncclTuningCache* tuningCache; // results of ncclTuningCompute() in peer pointer table mode
   int gpuCftSupport;
   bool gpuCftMulticastSupport;
   bool gpuCftCountedSupport;
