@@ -92,7 +92,7 @@ __device__ __forceinline__ void ncclSymkRun_AllGather_RailA2A_Cft(ncclSymkDevWor
       hasMcPeers && hasUcPeers ? ncclSymkAllGatherCftHierBufferCount : ncclSymkAllGatherCftHierBufferCount / 2;
     const size_t chunkBytes = ncclSymkAllGatherCftHierSmemBytes / bufferCount;
     const size_t chunkCount = divUp(count, chunkBytes);
-    static_assert(ncclSymkMcPerRankOffsetBytes % (2 * ncclSymkAllGatherCftChunkBytes) == 0);
+    static_assert(ncclSymkMcPerRankOffsetBytes % (2 * ncclSymkAllGatherCftChunkBytes) == 0, "check");
     const size_t fullChunkCount = count / chunkBytes;
     const uint32_t mcRank = teams.mcTeam.rank;
     // Rotate by MC-team rank with pattern 0 1 3 2 4 5 7 6 to diversify addresses.
